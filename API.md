@@ -1,100 +1,83 @@
 # PipPD API
 
-Этот файл описывает актуальный публичный API `PipPD`, который сейчас есть в коде проекта.
+Этот файл описывает текущий публичный API библиотеки `PipPD`.
+Описание здесь должно совпадать с реальным кодом, без легаси-имен и без старых fallback-слоев.
 
-## Требования к компиляции (PlatformIO)
+## Сборка
 
-`PipPD` использует C++17.
+Библиотека использует C++17.
 
-Для PlatformIO добавьте в `platformio.ini`:
+Для PlatformIO:
 
 ```ini
 build_unflags = -std=gnu++11
 build_flags = -std=gnu++17
 ```
 
----
-
 # 1. Подключение
-
-Основной include:
 
 ```cpp
 #include <PipPD.h>
 ```
 
-Совместимость со старым include пока тоже оставлена:
+# 2. Публичные типы
 
-```cpp
-#include <FUSB302.h>
-```
-
----
-
-# 2. Базовые типы
-
-Публичные типы:
+Основные типы:
 
 - `PipPD`
-- `PipPDConfig`
-- `PipPDStatus`
-- `PipPDInterrupts`
-- `PipPDDeviceId`
-- `PipPDMode`
-- `PipPDPowerRole`
-- `PipPDCCLine`
-- `PipPDSourceCurrent`
-- `PipPDSinkCurrent`
+- `Config`
+- `Status`
+- `Interrupts`
+- `ThresholdScan`
+- `DeviceId`
+- `Mode`
+- `CCLine`
+- `Current`
 
-Для плавного перехода сохранены alias-имена:
+Плоские enum-значения:
 
-- `FUSB302`
-- `FUSB302Config`
-- `FUSB302Status`
-- `FUSB302Interrupts`
-- `FUSB302DeviceId`
-
----
+- `DualRole`
+- `Source`
+- `Sink`
+- `None`
+- `CC1`
+- `CC2`
+- `UnknownCurrent`
+- `NoCurrent`
+- `UsbDefault`
+- `Current1A5`
+- `Current3A0`
 
 # 3. Инициализация
 
-Полный пример:
+Базовый пример:
 
 ```cpp
 PipPD pd;
 
-PipPDConfig config;
+Config config;
 config.wire = &Wire;
 config.i2cAddress = 0x22;
 config.interruptPin = 4;
-config.mode = PipPDMode::Sink;
-config.sourceCurrent = PipPDSourceCurrent::UsbDefault;
-config.enableVbusMonitoring = true;
-config.enableAutoCrc = false;
-config.enableSopPrime = false;
-config.enableSopDoublePrime = false;
+config.mode = Sink;
+config.sourceCurrent = UsbDefault;
 
 pd.begin(config);
 ```
 
-Минимальный пример:
+Значения по умолчанию:
 
-```cpp
-PipPD pd;
-pd.begin();
-```
+- `wire = &Wire`
+- `i2cAddress = 0x22`
+- `interruptPin = -1`
+- `mode = Sink`
+- `sourceCurrent = UsbDefault`
+- `enableVbusMonitoring = true`
+- `enableSopPrime = false`
+- `enableSopDoublePrime = false`
+- `enableAutoCrc = false`
 
-Что важно:
-
-- `wire` по умолчанию это `&Wire`
-- `i2cAddress` по умолчанию `0x22`
-- `interruptPin=-1` значит работа без линии `INT_N`
-- `mode` по умолчанию `PipPDMode::Sink`
-- библиотека сама читает `Device ID` и поднимает базовую конфигурацию чипа
-
----
-
-# 4. Runtime API
+# 4. Методы класса `PipPD`
 
 ## 4.1. Жизненный цикл
 
@@ -104,8 +87,8 @@ pd.reset();
 pd.update();
 ```
 
-- `begin(...)` инициализирует чип и стартует Type-C detection
-- `reset()` делает software reset FUSB302 и заново поднимает runtime
+- `begin(...)` читает `Device ID`, настраивает регистры и запускает базовый runtime
+- `reset()` делает software reset чипа и заново поднимает библиотеку
 - `update()` обновляет interrupts/status и attach state
 
 ## 4.2. Type-C detect
@@ -113,16 +96,16 @@ pd.update();
 ```cpp
 pd.restartDetection();
 pd.stopDetection();
-pd.setMode(PipPDMode::Sink);
-pd.setSourceCurrent(PipPDSourceCurrent::TypeC1_5A);
+pd.setMode(Sink);
+pd.setSourceCurrent(Current1A5);
 ```
 
-- `restartDetection()` заново запускает toggle-state чипа
-- `stopDetection()` останавливает detection и сбрасывает attach runtime
-- `setMode(...)` переключает `Sink`, `Source` или `DualRole`
+- `restartDetection()` заново запускает toggle detection
+- `stopDetection()` останавливает detection и сбрасывает attach-runtime
+- `setMode(...)` задает желаемый режим `Sink`, `Source`, `DualRole`
 - `setSourceCurrent(...)` меняет advertised source current
 
-## 4.3. Состояние
+## 4.3. Чтение состояния
 
 ```cpp
 pd.online();
@@ -131,7 +114,7 @@ pd.hasInterrupt();
 pd.vbusPresent();
 
 pd.mode();
-pd.powerRole();
+pd.role();
 pd.orientation();
 pd.sinkCurrent();
 
@@ -140,20 +123,32 @@ pd.status();
 pd.lastInterrupts();
 ```
 
-- `status()` возвращает весь текущий runtime snapshot
-- `deviceId()` возвращает распарсенный `Device ID`
-- `lastInterrupts()` возвращает последний считанный snapshot interrupt-регистров
+Что возвращают:
+
+- `online()` библиотека успешно инициализировала чип
+- `attached()` на текущий момент есть attach
+- `hasInterrupt()` линия `INT_N` активна
+- `vbusPresent()` в статусе выставлен `VBUSOK`
+- `mode()` текущий режим runtime
+- `role()` текущая определенная роль. Это `std::optional<Mode>`:
+  - `Sink` или `Source`, если роль уже определена
+  - пусто, если attach еще не определен
+- `orientation()` текущая линия `CC1/CC2`
+- `sinkCurrent()` уровень тока, считанный через `BC_LVL`
+- `deviceId()` распарсенный `Device ID`
+- `status()` полный снимок runtime состояния
+- `lastInterrupts()` последний считанный снимок interrupt-регистров
 
 ## 4.4. Interrupt API
 
 ```cpp
-PipPDInterrupts irq;
+Interrupts irq;
 pd.readInterrupts(irq);
 pd.clearInterrupts();
 ```
 
 - `readInterrupts(...)` читает `Interrupt`, `InterruptA`, `InterruptB`
-- `clearInterrupts()` делает чтение и тем самым сбрасывает latched interrupts внутри чипа
+- `clearInterrupts()` делает такое же чтение, но без сохранения во внешний объект
 
 ## 4.5. FIFO и PHY helpers
 
@@ -167,66 +162,43 @@ pd.readRxFifo(data, size);
 pd.startTransmit();
 ```
 
-Что важно:
+Это low-level слой вокруг PHY/FIFO.
+Здесь пока нет готового packet/message API.
 
-- это low-level слой вокруг PD PHY
-- здесь пока нет высокого packet/message API
-- `writeTxFifo(...)` и `readRxFifo(...)` работают с сырыми байтами
+## 4.6. Ручные измерения comparator/MDAC
 
-## 4.6. Измерения comparator/MDAC
+Точечные измерения:
 
 ```cpp
 bool high = false;
-pd.measureCC(PipPDCCLine::CC1, 20, high);
+pd.measureCC(CC1, 20, high);
 pd.measureVBUS(30, high);
 ```
 
-- `measureCC(...)` вручную переключает измерение на `CC1` или `CC2`
-- `measureVBUS(...)` использует VBUS measurement path
-- `mdac` передается как raw threshold value регистра `MEASURE`
+Сканирование диапазона порога:
 
----
+```cpp
+ThresholdScan scan;
+pd.scanCC(CC1, scan);
+pd.scanVBUS(scan);
+```
+
+Это полезно для диагностики платы и для понимания, почему один конкретный `mdac` дал `high` или `low`.
 
 # 5. Структуры данных
 
-## 5.1. `PipPDDeviceId`
+## 5.1. `DeviceId`
 
-```cpp
-auto id = pd.deviceId();
-id.raw;
-id.version;
-id.product;
-id.revision;
-```
+Поля:
 
-## 5.2. `PipPDStatus`
+- `raw`
+- `version`
+- `product`
+- `revision`
 
-Основные поля:
+## 5.2. `Interrupts`
 
-- `attached`
-- `toggleRunning`
-- `audioAccessory`
-- `vbusOk`
-- `activity`
-- `comparatorHigh`
-- `crcChecked`
-- `alert`
-- `wake`
-- `rxEmpty`
-- `rxFull`
-- `txEmpty`
-- `txFull`
-- `overCurrent`
-- `overTemperature`
-- `mode`
-- `role`
-- `cc`
-- `sinkCurrent`
-- `bcLevel`
-
-## 5.3. `PipPDInterrupts`
-
-Raw-поля:
+Raw-регистры:
 
 - `main`
 - `a`
@@ -252,24 +224,76 @@ Decoded flags:
 - `hardResetReceived`
 - `goodCrcSent`
 
----
+## 5.3. `ThresholdScan`
 
-# 6. Текущий scope
+Поля:
 
-Что уже есть:
+- `valid`
+- `alwaysLow`
+- `alwaysHigh`
+- `transitioned`
+- `lastHighMdac`
+- `firstLowMdac`
+
+Смысл:
+
+- `alwaysLow` означает, что comparator был low на всем диапазоне сканирования
+- `alwaysHigh` означает, что comparator был high на всем диапазоне сканирования
+- `transitioned` означает, что в процессе sweep найден переход из high в low
+- `lastHighMdac` это последний порог, на котором comparator еще был high
+- `firstLowMdac` это первый порог, на котором comparator стал low
+
+## 5.4. `Status`
+
+Поля верхнего уровня:
+
+- `attached`
+- `toggleRunning`
+- `audioAccessory`
+- `vbusOk`
+- `activity`
+- `comparatorHigh`
+- `crcChecked`
+- `alert`
+- `wake`
+- `rxEmpty`
+- `rxFull`
+- `txEmpty`
+- `txFull`
+- `overCurrent`
+- `overTemperature`
+- `mode`
+- `role`
+- `cc`
+- `sinkCurrent`
+- `bcLevel`
+
+Raw-регистры, которые тоже сохраняются:
+
+- `status0`
+- `status1`
+- `status1a`
+- `toggleCode`
+
+Это нужно для отладки и верификации реального поведения чипа на плате.
+
+# 6. Что уже реализовано
 
 - init/reset
 - autonomous Type-C detection
-- orientation detect `CC1/CC2`
+- attach/orientation detect
 - `VBUS` и `BC_LVL`
 - interrupt snapshot API
 - FIFO helpers
 - hard reset trigger
-- manual CC/VBUS comparator measurements
+- ручные `CC/VBUS` измерения
+- sweep-скан порогов для `CC/VBUS`
+- сохранение raw status bytes в runtime status
 
-Что пока не сделано:
+# 7. Что еще не реализовано
 
-- packet builder для PD сообщений
-- RX parser PD пакетов
-- полноценный policy engine
-- полный source path с VCONN/accessory logic
+- builder PD-пакетов
+- parser входящих PD-пакетов
+- message-level API
+- policy engine
+- полноценный source path с VCONN/accessory handling

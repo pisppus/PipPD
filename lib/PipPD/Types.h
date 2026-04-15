@@ -2,46 +2,32 @@
 
 #include <Arduino.h>
 #include <Wire.h>
+#include <optional>
 
-enum class PipPDMode : uint8_t
+enum Mode : uint8_t
 {
   DualRole,
   Source,
   Sink,
 };
 
-enum class PipPDPowerRole : uint8_t
-{
-  Unknown,
-  Source,
-  Sink,
-};
-
-enum class PipPDCCLine : uint8_t
+enum CCLine : uint8_t
 {
   None,
   CC1,
   CC2,
 };
 
-enum class PipPDSourceCurrent : uint8_t
+enum Current : uint8_t
 {
-  None,
+  UnknownCurrent,
+  NoCurrent,
   UsbDefault,
-  TypeC1_5A,
-  TypeC3_0A,
+  Current1A5,
+  Current3A0,
 };
 
-enum class PipPDSinkCurrent : uint8_t
-{
-  Unknown,
-  None,
-  UsbDefault,
-  TypeC1_5A,
-  TypeC3_0A,
-};
-
-struct PipPDDeviceId
+struct DeviceId
 {
   uint8_t raw = 0;
   uint8_t version = 0;
@@ -49,7 +35,7 @@ struct PipPDDeviceId
   uint8_t revision = 0;
 };
 
-struct PipPDInterrupts
+struct Interrupts
 {
   uint8_t main = 0;
   uint8_t a = 0;
@@ -75,7 +61,17 @@ struct PipPDInterrupts
   bool goodCrcSent = false;
 };
 
-struct PipPDStatus
+struct ThresholdScan
+{
+  bool valid = false;
+  bool alwaysLow = false;
+  bool alwaysHigh = false;
+  bool transitioned = false;
+  uint8_t lastHighMdac = 0;
+  uint8_t firstLowMdac = 0x3F;
+};
+
+struct Status
 {
   bool attached = false;
   bool toggleRunning = false;
@@ -92,32 +88,26 @@ struct PipPDStatus
   bool txFull = false;
   bool overCurrent = false;
   bool overTemperature = false;
-  PipPDMode mode = PipPDMode::DualRole;
-  PipPDPowerRole role = PipPDPowerRole::Unknown;
-  PipPDCCLine cc = PipPDCCLine::None;
-  PipPDSinkCurrent sinkCurrent = PipPDSinkCurrent::Unknown;
+  uint8_t status0 = 0;
+  uint8_t status1 = 0;
+  uint8_t status1a = 0;
+  uint8_t toggleCode = 0;
+  Mode mode = Sink;
+  std::optional<Mode> role{};
+  CCLine cc = None;
+  Current sinkCurrent = UnknownCurrent;
   uint8_t bcLevel = 0;
 };
 
-struct PipPDConfig
+struct Config
 {
   TwoWire *wire = &Wire;
   uint8_t i2cAddress = 0x22;
   int8_t interruptPin = -1;
-  PipPDMode mode = PipPDMode::Sink;
-  PipPDSourceCurrent sourceCurrent = PipPDSourceCurrent::UsbDefault;
+  Mode mode = Sink;
+  Current sourceCurrent = UsbDefault;
   bool enableVbusMonitoring = true;
   bool enableSopPrime = false;
   bool enableSopDoublePrime = false;
   bool enableAutoCrc = false;
 };
-
-using FUSB302Mode = PipPDMode;
-using FUSB302PowerRole = PipPDPowerRole;
-using FUSB302CCLine = PipPDCCLine;
-using FUSB302SourceCurrent = PipPDSourceCurrent;
-using FUSB302SinkCurrent = PipPDSinkCurrent;
-using FUSB302DeviceId = PipPDDeviceId;
-using FUSB302Interrupts = PipPDInterrupts;
-using FUSB302Status = PipPDStatus;
-using FUSB302Config = PipPDConfig;

@@ -100,4 +100,18 @@ namespace pippd_detail::reg
 
     constexpr uint8_t kInterruptBGoodCrcSent = 0x01;
 
+    constexpr uint8_t kTokenSync1 = 0x12;
+    constexpr uint8_t kTokenSync2 = 0x13;
+    constexpr uint8_t kTokenSync3 = 0x1B;
+    constexpr uint8_t kTokenReset1 = 0x15;
+    constexpr uint8_t kTokenReset2 = 0x16;
+    constexpr uint8_t kTokenJamCrc = 0xFF;
+    constexpr uint8_t kTokenEop = 0x14;
+    constexpr uint8_t kTokenTxOff = 0xFE;
+
+    constexpr uint8_t packSymToken(uint8_t byteCount)
+    {
+      return static_cast<uint8_t>(0x80 | (byteCount & 0x1F));
+    }
+
 }

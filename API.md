@@ -25,6 +25,8 @@ build_flags = -std=gnu++17
 Основные типы:
 
 - `PipPD`
+- `Protocol`
+- `SinkPolicy`
 - `Config`
 - `Status`
 - `Interrupts`
@@ -33,6 +35,20 @@ build_flags = -std=gnu++17
 - `Mode`
 - `CCLine`
 - `Current`
+- `MessageHeader`
+- `PdPacket`
+- `RxMessage`
+- `SourceCapabilities`
+- `FixedSupplyPdo`
+- `ProgrammableSupplyPdo`
+- `FixedRequestDataObject`
+- `PpsRequestDataObject`
+- `SinkPreferences`
+- `SinkContract`
+- `SinkState`
+- `SinkError`
+- `SupplyPreference`
+- `PowerPreference`
 
 Плоские enum-значения:
 
@@ -185,6 +201,144 @@ pd.scanVBUS(scan);
 
 Это полезно для диагностики платы и для понимания, почему один конкретный `mdac` дал `high` или `low`.
 
+## 4.7. Protocol layer
+
+`Protocol` это отдельный слой поверх `PipPD`.
+Он не лезет в policy/state machine и не раздувает low-level core, а занимается только PD packet/message уровнем.
+
+Базовое использование:
+
+```cpp
+PipPD pd;
+Protocol protocol(pd);
+```
+
+TX:
+
+```cpp
+PdPacket packet;
+packet.header.messageType = DataRequest;
+packet.header.dataObjectCount = 1;
+packet.objects[0] = Protocol::makeFixedRequest(rdo);
+
+protocol.transmitSop(packet);
+```
+
+RX:
+
+```cpp
+RxMessage message;
+if (protocol.receiveMessage(message)) {
+  if (Protocol::isControlMessage(message.packet)) {
+    // control message
+  }
+
+  if (Protocol::isSourceCapabilities(message.packet)) {
+    SourceCapabilities caps;
+    Protocol::extractSourceCapabilities(message.packet, caps);
+  }
+}
+```
+
+Что уже есть в `Protocol`:
+
+- encode/decode `MessageHeader`
+- typed decode `controlType(...)` / `dataType(...)`
+- builder/parser `PdPacket`
+- encode/decode fixed PDO
+- encode/decode PPS APDO
+- encode/decode fixed RDO
+- encode/decode PPS RDO
+- TX frame builder для `SOP`
+- RX message read из FIFO с decode header/object count/CRC
+- helper-ы `isControlMessage(...)`, `isDataMessage(...)`, `isSourceCapabilities(...)`
+- extract raw source capability list в `SourceCapabilities`
+
+Что важно:
+
+- `PipPD` по-прежнему остается low-level PHY core
+- `Protocol` не скрывает raw packet-механику
+- слой еще не является policy engine
+
+## 4.8. SinkPolicy layer
+
+`SinkPolicy` это отдельный negotiation layer поверх `PipPD + Protocol`.
+Он не лезет в регистры напрямую и не занимается packet parsing внутри себя.
+
+Базовое использование:
+
+```cpp
+PipPD pd;
+Protocol protocol(pd);
+SinkPolicy sinkPolicy(pd, protocol);
+
+SinkPreferences preferences;
+preferences.minVoltageMv = 5000;
+preferences.maxVoltageMv = 20000;
+preferences.minCurrentMa = 500;
+preferences.preference = PreferMaxPower;
+preferences.supply = FixedOnly;
+
+sinkPolicy.setLogStream(&Serial);
+sinkPolicy.begin(preferences);
+```
+
+В `loop()`:
+
+```cpp
+sinkPolicy.update();
+
+if (sinkPolicy.hasContract()) {
+  const auto &contract = sinkPolicy.contract();
+}
+```
+
+Основной API:
+
+- `begin(...)`
+- `configure(...)`
+- `setLogStream(...)`
+- `update()`
+- `state()`
+- `contract()`
+- `hasContract()`
+- `lastError()`
+- `preferences()`
+- `sourceCapabilities()`
+- `retryCount()`
+
+Текущая state machine:
+
+- `Idle`
+- `Unattached`
+- `WaitAttach`
+- `WaitSourceCaps`
+- `EvaluateCapabilities`
+- `SendRequest`
+- `WaitAccept`
+- `WaitPsRdy`
+- `Ready`
+- `ErrorRecovery`
+
+Что уже делает `SinkPolicy`:
+
+- ожидает attach
+- запрашивает и принимает `Source_Capabilities`
+- выбирает лучший fixed PDO по заданным критериям
+- отправляет `Request`
+- ждет `Accept` и `PS_RDY`
+- формирует активный contract
+- обрабатывает detach
+- делает timeout/retry
+- уходит в hard reset recovery
+
+Что он пока не делает:
+
+- PPS negotiation
+- dynamic PPS voltage changes
+- source mode
+- DRP
+
 # 5. Структуры данных
 
 ## 5.1. `DeviceId`
@@ -276,6 +430,133 @@ Raw-регистры, которые тоже сохраняются:
 - `toggleCode`
 
 Это нужно для отладки и верификации реального поведения чипа на плате.
+
+## 5.5. `MessageHeader`
+
+Поля:
+
+- `extended`
+- `dataObjectCount`
+- `messageId`
+- `powerRole`
+- `specRevision`
+- `dataRole`
+- `messageType`
+- `isDataMessage`
+
+`messageType` хранит raw 5-bit type code.
+Для typed decode нужно использовать `Protocol::controlType(...)` и `Protocol::dataType(...)`.
+
+## 5.6. `PdPacket`
+
+Поля:
+
+- `header`
+- `objects[7]`
+
+Это минимальный packet container без policy-логики.
+
+## 5.7. `RxMessage`
+
+Поля:
+
+- `packetType`
+- `packet`
+- `rawToken`
+- `crc`
+- `crcChecked`
+
+Это полный снимок одного входящего PD message, считанного из RX FIFO.
+
+## 5.8. `SourceCapabilities`
+
+Поля:
+
+- `raw[7]`
+- `count`
+
+Это уже выделенный список PDO/APDO из `Source_Capabilities`.
+Он сохраняет raw-объекты, а конкретный PDO можно разобрать через `Protocol::pdoType(...)`,
+`Protocol::parseFixedSourcePdo(...)` и `Protocol::parseProgrammableSupplyPdo(...)`.
+
+## 5.9. `SinkPreferences`
+
+Поля:
+
+- `minVoltageMv`
+- `maxVoltageMv`
+- `minCurrentMa`
+- `minPowerMw`
+- `supply`
+- `preference`
+
+`preference` определяет, как выбирать лучший fixed PDO:
+
+- `PreferMaxPower`
+- `PreferMaxVoltage`
+- `PreferMaxCurrent`
+
+`supply` уже закладывает расширение под следующий PPS этап:
+
+- `FixedOnly`
+- `PreferPps`
+
+Сейчас `SinkPolicy` реально выбирает только fixed PDO, но API уже готов к добавлению PPS пути без перелома слоя.
+
+## 5.10. `SinkContract`
+
+Поля:
+
+- `valid`
+- `pps`
+- `objectPosition`
+- `rawPdo`
+- `rawRdo`
+- `voltageMv`
+- `operatingCurrentMa`
+- `maximumCurrentMa`
+- `powerMw`
+
+Это итоговый активный sink contract после `Accept + PS_RDY`.
+
+## 5.11. `SinkState`
+
+Состояния:
+
+- `Idle`
+- `Unattached`
+- `WaitAttach`
+- `WaitSourceCaps`
+- `EvaluateCapabilities`
+- `SendRequest`
+- `WaitAccept`
+- `WaitPsRdy`
+- `Ready`
+- `ErrorRecovery`
+
+## 5.12. `SinkError`
+
+Основные ошибки:
+
+- `NoError`
+- `PhyFailure`
+- `ProtocolFailure`
+- `SourceCapsTimeout`
+- `InvalidSourceCaps`
+- `NoMatchingPdo`
+- `RequestTransmitFailed`
+- `AcceptTimeout`
+- `RequestRejected`
+- `RequestWait`
+- `PsRdyTimeout`
+- `HardResetRecovery`
+- `Detached`
+
+Дополнительно для текущего этапа:
+
+- SinkPolicy уже закрывает fixed PDO negotiation path
+- следующий шаг для этого слоя: PPS negotiation и dynamic voltage changes
+- richer packet trace/debug нужно добавлять уже поверх готового policy flow, а не вместо него
 
 # 6. Что уже реализовано
 

@@ -17,6 +17,7 @@ bool PipPD::begin(const Config &config)
   status_ = {};
   interrupts_ = {};
   online_ = false;
+  communicationMode_ = false;
 
   if (config_.wire == nullptr)
   {
@@ -70,6 +71,7 @@ bool PipPD::stopDetection()
   status_.role.reset();
   status_.cc = None;
   status_.sinkCurrent = UnknownCurrent;
+  communicationMode_ = false;
   return true;
 }
 
@@ -120,7 +122,15 @@ bool PipPD::enableAutoCrc(bool enabled)
 
 bool PipPD::sendHardReset()
 {
-  return configureTransmitPath() && writeRegister(reg::kControl3, reg::kControl3SendHardReset);
+  return configureTransmitPath() &&
+         writeRegister(reg::kControl3, static_cast<uint8_t>(reg::kControl3SendHardReset |
+                                                           reg::kControl3AutoRetry |
+                                                           (0x03U << reg::kControl3RetriesShift)));
+}
+
+bool PipPD::prepareTransmit()
+{
+  return configureTransmitPath();
 }
 
 bool PipPD::writeTxFifo(const uint8_t *data, size_t size)
@@ -194,6 +204,22 @@ bool PipPD::scanVBUS(ThresholdScan &scan, uint8_t maxMdac)
   return runThresholdScan(true, None, scan, maxMdac);
 }
 
+bool PipPD::readDebugRegisters(DebugRegisters &debug)
+{
+  return readRegister(reg::kSwitches0, debug.switches0) &&
+         readRegister(reg::kSwitches1, debug.switches1) &&
+         readRegister(reg::kMeasure, debug.measure) &&
+         readRegister(reg::kControl0, debug.control0) &&
+         readRegister(reg::kControl1, debug.control1) &&
+         readRegister(reg::kControl2, debug.control2) &&
+         readRegister(reg::kControl3, debug.control3) &&
+         readRegister(reg::kPower, debug.power) &&
+         readRegister(reg::kStatus0A, debug.status0a) &&
+         readRegister(reg::kStatus1A, debug.status1a) &&
+         readRegister(reg::kStatus0, debug.status0) &&
+         readRegister(reg::kStatus1, debug.status1);
+}
+
 bool PipPD::hasInterrupt() const
 {
   return config_.interruptPin >= 0 && digitalRead(config_.interruptPin) == LOW;
@@ -261,20 +287,28 @@ bool PipPD::readDeviceIdInternal()
 bool PipPD::initializeChip()
 {
   return readDeviceIdInternal() &&
-         writeRegister(reg::kPower, reg::kPowerToggle) &&
+         writeRegister(reg::kPower, reg::kPowerAll) &&
          writeRegister(reg::kMask, 0x00) &&
          writeRegister(reg::kMaskA, 0x00) &&
          writeRegister(reg::kMaskB, 0x00) &&
+         configurePdEngine() &&
          flushRxFifo() &&
          applyPdOptions() &&
          applyMode(config_.mode) &&
          refreshStatus();
 }
 
+bool PipPD::configurePdEngine()
+{
+  return writeRegister(reg::kPower, reg::kPowerAll) &&
+         writeRegister(reg::kControl3, static_cast<uint8_t>(reg::kControl3AutoRetry |
+                                                           (0x03U << reg::kControl3RetriesShift)));
+}
+
 bool PipPD::applyMode(Mode mode)
 {
   if (!applyControl0() ||
-      !writeRegister(reg::kPower, reg::kPowerToggle) ||
+      !writeRegister(reg::kPower, reg::kPowerAll) ||
       !writeRegister(reg::kMeasure, config_.enableVbusMonitoring ? reg::kMeasureVbus : kMeasureMdacOpen) ||
       !writeRegister(reg::kSwitches0, 0x00))
   {
@@ -290,6 +324,7 @@ bool PipPD::applyMode(Mode mode)
 
   status_ = {};
   status_.mode = mode;
+  communicationMode_ = false;
   return clearInterrupts();
 }
 
@@ -336,7 +371,7 @@ bool PipPD::configureDetectionPath(CCLine line)
     break;
   }
 
-  if (status_.role == Sink)
+  if (status_.role == Sink && config_.enableInternalPullDowns)
   {
     switches0 |= reg::kSwitches0Pdwn1 | reg::kSwitches0Pdwn2;
   }
@@ -362,7 +397,15 @@ bool PipPD::configureTransmitPath()
     switches1 |= reg::kSwitches1PowerRole | reg::kSwitches1DataRole;
   }
   switches1 |= (status_.cc == CC1) ? reg::kSwitches1TxCc1 : reg::kSwitches1TxCc2;
-  return writeRegister(reg::kSwitches1, switches1);
+  const auto control2 = static_cast<uint8_t>(encodeMode(config_.mode) << reg::kControl2ModeShift);
+  if (!writeRegister(reg::kControl2, control2) ||
+      !writeRegister(reg::kSwitches1, switches1))
+  {
+    return false;
+  }
+
+  communicationMode_ = true;
+  return true;
 }
 
 bool PipPD::refreshStatus()
@@ -405,6 +448,29 @@ bool PipPD::updateAttachState(uint8_t status0, uint8_t status1, uint8_t status1a
   status_.overCurrent = (status1 & reg::kStatus1Ocp) != 0;
   status_.overTemperature = (status1 & reg::kStatus1OverTemp) != 0;
 
+  if (communicationMode_)
+  {
+    if (!status_.vbusOk)
+    {
+      communicationMode_ = false;
+      status_.attached = false;
+      status_.toggleRunning = false;
+      status_.audioAccessory = false;
+      status_.role.reset();
+      status_.cc = None;
+      status_.sinkCurrent = UnknownCurrent;
+      return true;
+    }
+
+    status_.attached = true;
+    status_.toggleRunning = false;
+    if (status_.role == Sink)
+    {
+      return configureDetectionPath(status_.cc) && updateSinkCurrent();
+    }
+    return configureDetectionPath(status_.cc);
+  }
+
   switch (const auto toggle = decodeToggleResult(status1a); toggle)
   {
   case ToggleResult::SourceCC1:
@@ -414,7 +480,7 @@ bool PipPD::updateAttachState(uint8_t status0, uint8_t status1, uint8_t status1a
     status_.role = Source;
     status_.cc = CC1;
     status_.sinkCurrent = UnknownCurrent;
-    return configureDetectionPath(CC1);
+    return configureDetectionPath(CC1) && configureTransmitPath();
 
   case ToggleResult::SourceCC2:
     status_.attached = true;
@@ -423,7 +489,7 @@ bool PipPD::updateAttachState(uint8_t status0, uint8_t status1, uint8_t status1a
     status_.role = Source;
     status_.cc = CC2;
     status_.sinkCurrent = UnknownCurrent;
-    return configureDetectionPath(CC2);
+    return configureDetectionPath(CC2) && configureTransmitPath();
 
   case ToggleResult::SinkCC1:
     status_.attached = true;
@@ -431,7 +497,7 @@ bool PipPD::updateAttachState(uint8_t status0, uint8_t status1, uint8_t status1a
     status_.audioAccessory = false;
     status_.role = Sink;
     status_.cc = CC1;
-    return configureDetectionPath(CC1) && updateSinkCurrent();
+    return configureDetectionPath(CC1) && configureTransmitPath() && updateSinkCurrent();
 
   case ToggleResult::SinkCC2:
     status_.attached = true;
@@ -439,7 +505,7 @@ bool PipPD::updateAttachState(uint8_t status0, uint8_t status1, uint8_t status1a
     status_.audioAccessory = false;
     status_.role = Sink;
     status_.cc = CC2;
-    return configureDetectionPath(CC2) && updateSinkCurrent();
+    return configureDetectionPath(CC2) && configureTransmitPath() && updateSinkCurrent();
 
   case ToggleResult::AudioAccessory:
     status_.attached = true;
@@ -448,7 +514,7 @@ bool PipPD::updateAttachState(uint8_t status0, uint8_t status1, uint8_t status1a
     status_.role = Source;
     status_.cc = CC1;
     status_.sinkCurrent = UnknownCurrent;
-    return configureDetectionPath(CC1);
+    return configureDetectionPath(CC1) && configureTransmitPath();
 
   case ToggleResult::Running:
     status_.attached = false;

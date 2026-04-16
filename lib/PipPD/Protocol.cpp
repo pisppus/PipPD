@@ -267,7 +267,7 @@ bool Protocol::parsePayload(const uint8_t *payload, size_t payloadSize, PdPacket
   return true;
 }
 
-bool Protocol::buildSopTxFrame(const PdPacket &packet, uint8_t *buffer, size_t bufferSize, size_t &frameSize)
+bool Protocol::buildSopTxFrame(const PdPacket &packet, uint8_t *buffer, size_t bufferSize, size_t &frameSize, bool appendTxOn)
 {
   uint8_t payload[kMaxPayloadSize]{};
   size_t payloadSize = 0;
@@ -276,7 +276,7 @@ bool Protocol::buildSopTxFrame(const PdPacket &packet, uint8_t *buffer, size_t b
     return false;
   }
 
-  frameSize = kSopTokenCount + 1 + payloadSize + kTrailerTokenCount;
+  frameSize = kSopTokenCount + 1 + payloadSize + kTrailerTokenCount + (appendTxOn ? 1 : 0);
   if (buffer == nullptr || bufferSize < frameSize)
   {
     return false;
@@ -295,6 +295,10 @@ bool Protocol::buildSopTxFrame(const PdPacket &packet, uint8_t *buffer, size_t b
   buffer[offset++] = reg::kTokenJamCrc;
   buffer[offset++] = reg::kTokenEop;
   buffer[offset++] = reg::kTokenTxOff;
+  if (appendTxOn)
+  {
+    buffer[offset++] = reg::kTokenTxOn;
+  }
 
   frameSize = offset;
   return true;
@@ -302,16 +306,39 @@ bool Protocol::buildSopTxFrame(const PdPacket &packet, uint8_t *buffer, size_t b
 
 bool Protocol::transmitSop(const PdPacket &packet)
 {
+  TxResult ignored;
+  return transmitSop(packet, ignored);
+}
+
+bool Protocol::transmitSop(const PdPacket &packet, TxResult &result)
+{
   uint8_t frame[40]{};
   size_t frameSize = 0;
-  if (!buildSopTxFrame(packet, frame, sizeof(frame), frameSize))
+  result = {};
+  result.payloadBuilt = true;
+  const auto useTxOnToken = phy_.config().transmitStart == StartWithFifoToken;
+  result.usedTxOnToken = useTxOnToken;
+  result.frameBuilt = buildSopTxFrame(packet, frame, sizeof(frame), frameSize, useTxOnToken);
+  result.frameSize = frameSize;
+  if (!result.frameBuilt)
   {
     return false;
   }
 
-  return phy_.flushTxFifo() &&
-         phy_.writeTxFifo(frame, frameSize) &&
-         phy_.startTransmit();
+  result.flushed = phy_.flushTxFifo();
+  delayMicroseconds(250);
+  result.prepared = result.flushed && phy_.prepareTransmit();
+  result.written = result.prepared && phy_.writeTxFifo(frame, frameSize);
+  result.started = result.written && (useTxOnToken || phy_.startTransmit());
+  delayMicroseconds(250);
+  result.debugRead = phy_.readDebugRegisters(result.after);
+  result.ok = result.started;
+  if (!result.ok)
+  {
+    return false;
+  }
+
+  return true;
 }
 
 bool Protocol::receiveMessage(RxMessage &message)

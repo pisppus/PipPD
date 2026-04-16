@@ -35,9 +35,10 @@ public:
 
   [[nodiscard]] static bool buildPayload(const PdPacket &packet, uint8_t *buffer, size_t bufferSize, size_t &payloadSize);
   [[nodiscard]] static bool parsePayload(const uint8_t *payload, size_t payloadSize, PdPacket &packet);
-  [[nodiscard]] static bool buildSopTxFrame(const PdPacket &packet, uint8_t *buffer, size_t bufferSize, size_t &frameSize);
+  [[nodiscard]] static bool buildSopTxFrame(const PdPacket &packet, uint8_t *buffer, size_t bufferSize, size_t &frameSize, bool appendTxOn = false);
 
   [[nodiscard]] bool transmitSop(const PdPacket &packet);
+  [[nodiscard]] bool transmitSop(const PdPacket &packet, TxResult &result);
   [[nodiscard]] bool receiveMessage(RxMessage &message);
 
 private:

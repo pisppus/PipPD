@@ -1,74 +1,87 @@
 # PipPD API
 
-Этот файл описывает текущий публичный API библиотеки `PipPD`.
-Описание здесь должно совпадать с реальным кодом, без легаси-имен и без старых fallback-слоев.
+This document describes the current public API of `PipPD`.
 
-## Сборка
+The goal is accuracy over marketing. PipPD is not a full USB-PD stack. It is a compact FUSB302-oriented library with a clean split between PHY access, packet encoding, and sink policy.
 
-Библиотека использует C++17.
+## Build
 
-Для PlatformIO:
+PipPD uses C++17.
+
+For PlatformIO:
 
 ```ini
 build_unflags = -std=gnu++11
 build_flags = -std=gnu++17
 ```
 
-# 1. Подключение
+## Architecture
 
-```cpp
-#include <PipPD.h>
-```
+The library is split into three layers:
 
-# 2. Публичные типы
+- `PipPD`: FUSB302 PHY / register / FIFO / CC / VBUS handling
+- `Protocol`: USB-PD packet encoding, parsing, TX frame building, and RX decoding
+- `SinkPolicy`: sink-side negotiation, retries, timeouts, PPS selection, fallback, and recovery
 
-Основные типы:
+Important boundaries:
+
+- `PipPD` does not implement high-level negotiation policy
+- `Protocol` does not know about contract selection or recovery policy
+- `SinkPolicy` works through `PipPD + Protocol` and does not reach into FUSB302 registers directly
+
+## Public Types
+
+Main classes:
 
 - `PipPD`
 - `Protocol`
 - `SinkPolicy`
+
+Core config and state:
+
 - `Config`
 - `Status`
 - `Interrupts`
+- `DebugRegisters`
 - `ThresholdScan`
 - `DeviceId`
+
+PHY enums:
+
 - `Mode`
 - `CCLine`
 - `Current`
+- `TransmitStart`
+
+Protocol types:
+
 - `MessageHeader`
 - `PdPacket`
 - `RxMessage`
+- `TxResult`
 - `SourceCapabilities`
 - `FixedSupplyPdo`
 - `ProgrammableSupplyPdo`
 - `FixedRequestDataObject`
 - `PpsRequestDataObject`
+
+Sink policy types:
+
 - `SinkPreferences`
 - `SinkContract`
+- `SinkContractType`
 - `SinkState`
 - `SinkError`
 - `SupplyPreference`
 - `PowerPreference`
 
-Плоские enum-значения:
+## PipPD
 
-- `DualRole`
-- `Source`
-- `Sink`
-- `None`
-- `CC1`
-- `CC2`
-- `UnknownCurrent`
-- `NoCurrent`
-- `UsbDefault`
-- `Current1A5`
-- `Current3A0`
-
-# 3. Инициализация
-
-Базовый пример:
+### Basic setup
 
 ```cpp
+#include <PipPD.h>
+
 PipPD pd;
 
 Config config;
@@ -77,25 +90,36 @@ config.i2cAddress = 0x22;
 config.interruptPin = 4;
 config.mode = Sink;
 config.sourceCurrent = UsbDefault;
+config.enableInternalPullDowns = true;
+config.transmitStart = StartWithControl0;
 
 pd.begin(config);
 ```
 
-Значения по умолчанию:
+### `Config`
 
-- `wire = &Wire`
-- `i2cAddress = 0x22`
-- `interruptPin = -1`
-- `mode = Sink`
-- `sourceCurrent = UsbDefault`
-- `enableVbusMonitoring = true`
-- `enableSopPrime = false`
-- `enableSopDoublePrime = false`
-- `enableAutoCrc = false`
+Fields:
 
-# 4. Методы класса `PipPD`
+- `wire`
+- `i2cAddress`
+- `interruptPin`
+- `mode`
+- `sourceCurrent`
+- `enableInternalPullDowns`
+- `enableVbusMonitoring`
+- `enableSopPrime`
+- `enableSopDoublePrime`
+- `enableAutoCrc`
+- `transmitStart`
 
-## 4.1. Жизненный цикл
+Notes:
+
+- `enableInternalPullDowns = true` uses FUSB302 internal sink pull-downs on CC1/CC2
+- Set `enableInternalPullDowns = false` only if the board already provides the sink pull-down network externally
+- `StartWithControl0` starts TX with `CONTROL0.TX_START`
+- `StartWithFifoToken` starts TX with the `TXON` FIFO token
+
+### Lifecycle
 
 ```cpp
 pd.begin(config);
@@ -103,11 +127,7 @@ pd.reset();
 pd.update();
 ```
 
-- `begin(...)` читает `Device ID`, настраивает регистры и запускает базовый runtime
-- `reset()` делает software reset чипа и заново поднимает библиотеку
-- `update()` обновляет interrupts/status и attach state
-
-## 4.2. Type-C detect
+### Type-C runtime helpers
 
 ```cpp
 pd.restartDetection();
@@ -116,12 +136,7 @@ pd.setMode(Sink);
 pd.setSourceCurrent(Current1A5);
 ```
 
-- `restartDetection()` заново запускает toggle detection
-- `stopDetection()` останавливает detection и сбрасывает attach-runtime
-- `setMode(...)` задает желаемый режим `Sink`, `Source`, `DualRole`
-- `setSourceCurrent(...)` меняет advertised source current
-
-## 4.3. Чтение состояния
+### Status access
 
 ```cpp
 pd.online();
@@ -139,100 +154,75 @@ pd.status();
 pd.lastInterrupts();
 ```
 
-Что возвращают:
-
-- `online()` библиотека успешно инициализировала чип
-- `attached()` на текущий момент есть attach
-- `hasInterrupt()` линия `INT_N` активна
-- `vbusPresent()` в статусе выставлен `VBUSOK`
-- `mode()` текущий режим runtime
-- `role()` текущая определенная роль. Это `std::optional<Mode>`:
-  - `Sink` или `Source`, если роль уже определена
-  - пусто, если attach еще не определен
-- `orientation()` текущая линия `CC1/CC2`
-- `sinkCurrent()` уровень тока, считанный через `BC_LVL`
-- `deviceId()` распарсенный `Device ID`
-- `status()` полный снимок runtime состояния
-- `lastInterrupts()` последний считанный снимок interrupt-регистров
-
-## 4.4. Interrupt API
-
-```cpp
-Interrupts irq;
-pd.readInterrupts(irq);
-pd.clearInterrupts();
-```
-
-- `readInterrupts(...)` читает `Interrupt`, `InterruptA`, `InterruptB`
-- `clearInterrupts()` делает такое же чтение, но без сохранения во внешний объект
-
-## 4.5. FIFO и PHY helpers
+### FIFO / PHY helpers
 
 ```cpp
 pd.flushRxFifo();
 pd.flushTxFifo();
 pd.enableAutoCrc(true);
+pd.prepareTransmit();
 pd.sendHardReset();
 pd.writeTxFifo(data, size);
 pd.readRxFifo(data, size);
 pd.startTransmit();
 ```
 
-Это low-level слой вокруг PHY/FIFO.
-Здесь пока нет готового packet/message API.
-
-## 4.6. Ручные измерения comparator/MDAC
-
-Точечные измерения:
+### Debug and measurement helpers
 
 ```cpp
+DebugRegisters debug;
+pd.readDebugRegisters(debug);
+
 bool high = false;
 pd.measureCC(CC1, 20, high);
 pd.measureVBUS(30, high);
-```
 
-Сканирование диапазона порога:
-
-```cpp
 ThresholdScan scan;
 pd.scanCC(CC1, scan);
 pd.scanVBUS(scan);
 ```
 
-Это полезно для диагностики платы и для понимания, почему один конкретный `mdac` дал `high` или `low`.
+## Protocol
 
-## 4.7. Protocol layer
-
-`Protocol` это отдельный слой поверх `PipPD`.
-Он не лезет в policy/state machine и не раздувает low-level core, а занимается только PD packet/message уровнем.
-
-Базовое использование:
+### Basic setup
 
 ```cpp
-PipPD pd;
+#include <Protocol.h>
+
 Protocol protocol(pd);
 ```
 
-TX:
+### Responsibilities
+
+- encode/decode `MessageHeader`
+- build/parse `PdPacket`
+- classify control and data messages
+- encode/decode fixed PDOs
+- encode/decode PPS APDOs
+- encode/decode fixed RDOs
+- encode/decode PPS RDOs
+- build TX frames for SOP messages
+- receive and decode PD messages from FUSB302 RX FIFO
+- extract `SourceCapabilities`
+
+### Example usage
 
 ```cpp
-PdPacket packet;
-packet.header.messageType = DataRequest;
-packet.header.dataObjectCount = 1;
-packet.objects[0] = Protocol::makeFixedRequest(rdo);
+uint32_t rawPdo = Protocol::makeFixedSourcePdo(fixedPdo);
+auto parsedFixed = Protocol::parseFixedSourcePdo(rawPdo);
 
-protocol.transmitSop(packet);
+uint32_t rawApdo = Protocol::makeProgrammableSupplyPdo(ppsApdo);
+auto parsedPps = Protocol::parseProgrammableSupplyPdo(rawApdo);
+
+uint32_t rawRdo = Protocol::makePpsRequest(ppsRequest);
+auto parsedRdo = Protocol::parsePpsRequest(rawRdo);
 ```
 
-RX:
+### RX
 
 ```cpp
 RxMessage message;
 if (protocol.receiveMessage(message)) {
-  if (Protocol::isControlMessage(message.packet)) {
-    // control message
-  }
-
   if (Protocol::isSourceCapabilities(message.packet)) {
     SourceCapabilities caps;
     Protocol::extractSourceCapabilities(message.packet, caps);
@@ -240,34 +230,39 @@ if (protocol.receiveMessage(message)) {
 }
 ```
 
-Что уже есть в `Protocol`:
-
-- encode/decode `MessageHeader`
-- typed decode `controlType(...)` / `dataType(...)`
-- builder/parser `PdPacket`
-- encode/decode fixed PDO
-- encode/decode PPS APDO
-- encode/decode fixed RDO
-- encode/decode PPS RDO
-- TX frame builder для `SOP`
-- RX message read из FIFO с decode header/object count/CRC
-- helper-ы `isControlMessage(...)`, `isDataMessage(...)`, `isSourceCapabilities(...)`
-- extract raw source capability list в `SourceCapabilities`
-
-Что важно:
-
-- `PipPD` по-прежнему остается low-level PHY core
-- `Protocol` не скрывает raw packet-механику
-- слой еще не является policy engine
-
-## 4.8. SinkPolicy layer
-
-`SinkPolicy` это отдельный negotiation layer поверх `PipPD + Protocol`.
-Он не лезет в регистры напрямую и не занимается packet parsing внутри себя.
-
-Базовое использование:
+### TX
 
 ```cpp
+PdPacket packet{};
+packet.header.isDataMessage = false;
+packet.header.messageType = CtrlGetSourceCap;
+
+protocol.transmitSop(packet);
+```
+
+### `TxResult`
+
+`TxResult` exposes step-by-step TX diagnostics:
+
+- `payloadBuilt`
+- `frameBuilt`
+- `flushed`
+- `prepared`
+- `written`
+- `started`
+- `debugRead`
+- `ok`
+- `usedTxOnToken`
+- `frameSize`
+- `after`
+
+## SinkPolicy
+
+### Basic setup
+
+```cpp
+#include <SinkPolicy.h>
+
 PipPD pd;
 Protocol protocol(pd);
 SinkPolicy sinkPolicy(pd, protocol);
@@ -275,39 +270,52 @@ SinkPolicy sinkPolicy(pd, protocol);
 SinkPreferences preferences;
 preferences.minVoltageMv = 5000;
 preferences.maxVoltageMv = 20000;
+preferences.preferredVoltageMv = 9000;
 preferences.minCurrentMa = 500;
+preferences.preferredCurrentMa = 2000;
+preferences.supply = PreferPps;
 preferences.preference = PreferMaxPower;
-preferences.supply = FixedOnly;
 
 sinkPolicy.setLogStream(&Serial);
 sinkPolicy.begin(preferences);
 ```
 
-В `loop()`:
+In `loop()`:
 
 ```cpp
 sinkPolicy.update();
 
 if (sinkPolicy.hasContract()) {
-  const auto &contract = sinkPolicy.contract();
+  const auto& contract = sinkPolicy.contract();
 }
 ```
 
-Основной API:
+### Main API
 
 - `begin(...)`
 - `configure(...)`
 - `setLogStream(...)`
 - `update()`
+- `evaluateSourceCapabilities(...)`
+- `requestPps(...)`
+- `isPpsRequestValid(...)`
 - `state()`
 - `contract()`
 - `hasContract()`
+- `isPpsContract()`
 - `lastError()`
 - `preferences()`
 - `sourceCapabilities()`
 - `retryCount()`
+- `clearTrace()`
+- `traceCount()`
+- `traceCapacity()`
+- `traceEvent(...)`
+- `printTrace(...)`
 
-Текущая state machine:
+### State machine
+
+States:
 
 - `Idle`
 - `Unattached`
@@ -320,195 +328,150 @@ if (sinkPolicy.hasContract()) {
 - `Ready`
 - `ErrorRecovery`
 
-Что уже делает `SinkPolicy`:
+### Current behavior
 
-- ожидает attach
-- запрашивает и принимает `Source_Capabilities`
-- выбирает лучший fixed PDO по заданным критериям
-- отправляет `Request`
-- ждет `Accept` и `PS_RDY`
-- формирует активный contract
-- обрабатывает detach
-- делает timeout/retry
-- уходит в hard reset recovery
+`SinkPolicy` currently supports:
 
-Что он пока не делает:
+- attach wait
+- `Source_Capabilities` receive and decode
+- fixed PDO selection
+- PPS APDO selection
+- explicit `PreferPps -> fixed` fallback
+- `Request -> Accept -> PS_RDY -> Ready`
+- retries and timeouts
+- detach recovery
+- hard-reset recovery
+- dynamic PPS updates on top of an active PPS contract
 
-- PPS negotiation
-- dynamic PPS voltage changes
-- source mode
-- DRP
+## PPS behavior
 
-# 5. Структуры данных
+### Enabling `PreferPps`
 
-## 5.1. `DeviceId`
+```cpp
+SinkPreferences preferences;
+preferences.supply = PreferPps;
+preferences.preferredVoltageMv = 9000;
+preferences.preferredCurrentMa = 2000;
+```
 
-Поля:
+When `preferences.supply == PreferPps`, `SinkPolicy`:
 
-- `raw`
-- `version`
-- `product`
-- `revision`
+1. Tries to find a matching PPS APDO
+2. Validates and normalizes the requested PPS voltage/current
+3. Builds a PPS request if valid
+4. Falls back to a fixed PDO if no suitable PPS APDO is available
 
-## 5.2. `Interrupts`
+### How to tell whether the contract is PPS
 
-Raw-регистры:
+```cpp
+if (sinkPolicy.isPpsContract()) {
+  const auto& contract = sinkPolicy.contract();
+}
+```
 
-- `main`
-- `a`
-- `b`
+Or check:
 
-Decoded flags:
+```cpp
+if (sinkPolicy.contract().type == PpsContract) {
+}
+```
 
-- `vbusOk`
-- `activity`
-- `compChanged`
-- `crcChecked`
-- `alert`
-- `wake`
-- `collision`
-- `bcLevelChanged`
-- `ocpOrTemp`
-- `toggleDone`
-- `softFail`
-- `retryFail`
-- `hardResetSent`
-- `txSent`
-- `softResetReceived`
-- `hardResetReceived`
-- `goodCrcSent`
+### Dynamic PPS update
 
-## 5.3. `ThresholdScan`
+```cpp
+if (sinkPolicy.isPpsContract()) {
+  const bool queued = sinkPolicy.requestPps(8000, 1500);
+}
+```
 
-Поля:
+Rules:
 
-- `valid`
-- `alwaysLow`
-- `alwaysHigh`
-- `transitioned`
-- `lastHighMdac`
-- `firstLowMdac`
+- works only from `Ready`
+- works only when the active contract is actually PPS
+- the request must stay within the active APDO limits
+- the request must use valid PPS steps:
+  - voltage step = `20 mV`
+  - current step = `50 mA`
 
-Смысл:
+### PPS fallback / reject / timeout behavior
 
-- `alwaysLow` означает, что comparator был low на всем диапазоне сканирования
-- `alwaysHigh` означает, что comparator был high на всем диапазоне сканирования
-- `transitioned` означает, что в процессе sweep найден переход из high в low
-- `lastHighMdac` это последний порог, на котором comparator еще был high
-- `firstLowMdac` это первый порог, на котором comparator стал low
+Initial PPS negotiation:
 
-## 5.4. `Status`
+- if no suitable PPS APDO exists, `SinkPolicy` falls back to fixed PDO selection
+- if the initial PPS request is rejected or answered with `Wait`, `SinkPolicy` falls back to the fixed path
 
-Поля верхнего уровня:
+Active PPS update:
 
-- `attached`
-- `toggleRunning`
-- `audioAccessory`
-- `vbusOk`
-- `activity`
-- `comparatorHigh`
-- `crcChecked`
-- `alert`
-- `wake`
-- `rxEmpty`
-- `rxFull`
-- `txEmpty`
-- `txFull`
-- `overCurrent`
-- `overTemperature`
-- `mode`
-- `role`
-- `cc`
-- `sinkCurrent`
-- `bcLevel`
+- if `requestPps(...)` is invalid, it returns `false` and `lastError()` becomes `PpsRequestInvalid`
+- if a PPS update is rejected, the old contract stays active and `lastError()` becomes `PpsUpdateRejected`
+- if a PPS update gets `Wait`, the old contract stays active and `lastError()` becomes `RequestWait`
+- if a PPS update times out on `Accept` or `PS_RDY`, the old contract stays active and `lastError()` becomes `PpsUpdateTimeout`
 
-Raw-регистры, которые тоже сохраняются:
+### Trace / history usage
 
-- `status0`
-- `status1`
-- `status1a`
-- `toggleCode`
+`SinkPolicy` keeps a compact fixed-size ring buffer of policy events.
 
-Это нужно для отладки и верификации реального поведения чипа на плате.
+Stored events include:
 
-## 5.5. `MessageHeader`
+- attach / detach
+- `Source_Capabilities` received
+- fixed PDO or PPS APDO selection
+- request sent
+- `Accept` / `Reject` / `Wait` / `PS_RDY`
+- contract ready
+- PPS update request / apply / reject / timeout
+- hard reset
+- timeout
+- retry
+- `PreferPps -> fixed` fallback
+- error recovery enter / exit
 
-Поля:
+API:
 
-- `extended`
-- `dataObjectCount`
-- `messageId`
-- `powerRole`
-- `specRevision`
-- `dataRole`
-- `messageType`
-- `isDataMessage`
+```cpp
+sinkPolicy.clearTrace();
 
-`messageType` хранит raw 5-bit type code.
-Для typed decode нужно использовать `Protocol::controlType(...)` и `Protocol::dataType(...)`.
+SinkTraceEvent event;
+if (sinkPolicy.traceEvent(0, event)) {
+}
 
-## 5.6. `PdPacket`
+sinkPolicy.printTrace(Serial);
+```
 
-Поля:
+Notes:
 
-- `header`
-- `objects[7]`
+- trace is policy-level history, not a full packet capture
+- the buffer is fixed-size and uses no dynamic allocation
+- use it to inspect the last negotiation/recovery decisions during bring-up
 
-Это минимальный packet container без policy-логики.
+## Data Structures
 
-## 5.7. `RxMessage`
+### `SinkPreferences`
 
-Поля:
-
-- `packetType`
-- `packet`
-- `rawToken`
-- `crc`
-- `crcChecked`
-
-Это полный снимок одного входящего PD message, считанного из RX FIFO.
-
-## 5.8. `SourceCapabilities`
-
-Поля:
-
-- `raw[7]`
-- `count`
-
-Это уже выделенный список PDO/APDO из `Source_Capabilities`.
-Он сохраняет raw-объекты, а конкретный PDO можно разобрать через `Protocol::pdoType(...)`,
-`Protocol::parseFixedSourcePdo(...)` и `Protocol::parseProgrammableSupplyPdo(...)`.
-
-## 5.9. `SinkPreferences`
-
-Поля:
+Fields:
 
 - `minVoltageMv`
 - `maxVoltageMv`
+- `preferredVoltageMv`
 - `minCurrentMa`
+- `preferredCurrentMa`
 - `minPowerMw`
 - `supply`
 - `preference`
 
-`preference` определяет, как выбирать лучший fixed PDO:
+Meaning:
 
-- `PreferMaxPower`
-- `PreferMaxVoltage`
-- `PreferMaxCurrent`
+- `preferredVoltageMv` is the target voltage for fixed and PPS selection
+- `preferredCurrentMa` is the preferred operating current
+- `supply = FixedOnly` disables PPS selection
+- `supply = PreferPps` tries PPS first and may fall back to fixed
 
-`supply` уже закладывает расширение под следующий PPS этап:
+### `SinkContract`
 
-- `FixedOnly`
-- `PreferPps`
-
-Сейчас `SinkPolicy` реально выбирает только fixed PDO, но API уже готов к добавлению PPS пути без перелома слоя.
-
-## 5.10. `SinkContract`
-
-Поля:
+Fields:
 
 - `valid`
-- `pps`
+- `type`
 - `objectPosition`
 - `rawPdo`
 - `rawRdo`
@@ -516,27 +479,19 @@ Raw-регистры, которые тоже сохраняются:
 - `operatingCurrentMa`
 - `maximumCurrentMa`
 - `powerMw`
+- `ppsMinVoltageMv`
+- `ppsMaxVoltageMv`
+- `ppsMaxCurrentMa`
 
-Это итоговый активный sink contract после `Accept + PS_RDY`.
+Meaning:
 
-## 5.11. `SinkState`
+- `type` is `FixedContract` or `PpsContract`
+- for fixed contracts, PPS fields remain zero
+- for PPS contracts, the active APDO limits are exposed explicitly
 
-Состояния:
+### `SinkError`
 
-- `Idle`
-- `Unattached`
-- `WaitAttach`
-- `WaitSourceCaps`
-- `EvaluateCapabilities`
-- `SendRequest`
-- `WaitAccept`
-- `WaitPsRdy`
-- `Ready`
-- `ErrorRecovery`
-
-## 5.12. `SinkError`
-
-Основные ошибки:
+Important values:
 
 - `NoError`
 - `PhyFailure`
@@ -545,36 +500,61 @@ Raw-регистры, которые тоже сохраняются:
 - `InvalidSourceCaps`
 - `NoMatchingPdo`
 - `RequestTransmitFailed`
+- `Busy`
+- `NoPdResponse`
 - `AcceptTimeout`
 - `RequestRejected`
 - `RequestWait`
 - `PsRdyTimeout`
+- `PpsNotActive`
+- `PpsRequestInvalid`
+- `PpsUpdateRejected`
+- `PpsUpdateTimeout`
 - `HardResetRecovery`
 - `Detached`
+- `RetryLimitReached`
 
-Дополнительно для текущего этапа:
+Practical meaning:
 
-- SinkPolicy уже закрывает fixed PDO negotiation path
-- следующий шаг для этого слоя: PPS negotiation и dynamic voltage changes
-- richer packet trace/debug нужно добавлять уже поверх готового policy flow, а не вместо него
+- `NoPdResponse`: the source advertised Type-C current but did not answer PD messages
+- `PpsNotActive`: `requestPps(...)` was called when the active contract is not PPS
+- `PpsRequestInvalid`: requested PPS voltage/current is outside the active APDO or uses invalid PPS step sizes
+- `PpsUpdateRejected`: the source rejected a PPS update while keeping the previous contract active
 
-# 6. Что уже реализовано
+## Typical Failure Scenarios
 
-- init/reset
-- autonomous Type-C detection
-- attach/orientation detect
-- `VBUS` и `BC_LVL`
-- interrupt snapshot API
-- FIFO helpers
-- hard reset trigger
-- ручные `CC/VBUS` измерения
-- sweep-скан порогов для `CC/VBUS`
-- сохранение raw status bytes в runtime status
+- empty or malformed `Source_Capabilities`: `evaluateSourceCapabilities(...)` fails, or runtime negotiation enters recovery with `InvalidSourceCaps`
+- unsupported PDO set only: selection fails with `NoMatchingPdo`
+- request sent but `Accept` never arrives: `AcceptTimeout`
+- `Accept` arrives but `PS_RDY` never arrives: `PsRdyTimeout`
+- initial PPS request rejected or answered with `Wait`: policy falls back to fixed PDO selection
+- active PPS update rejected, answered with `Wait`, or timed out: previous contract remains active
 
-# 7. Что еще не реализовано
+## Fallback Semantics
 
-- builder PD-пакетов
-- parser входящих PD-пакетов
-- message-level API
-- policy engine
-- полноценный source path с VCONN/accessory handling
+- `PreferPps` tries PPS selection first
+- if no suitable PPS APDO exists, policy falls back to fixed PDO selection
+- if the initial PPS request is rejected or answered with `Wait`, policy falls back to fixed PDO selection
+- active PPS update failures do not clear the current contract; they keep the previous contract and surface the reason through `lastError()`
+
+## Supported Today
+
+- FUSB302 PHY/core support
+- PD protocol TX/RX
+- `Source_Capabilities` decode
+- fixed PDO negotiation
+- PPS APDO negotiation
+- `PreferPps -> fixed PDO` fallback
+- active PPS voltage/current update
+- retries, timeouts, and recovery
+- debug register dump
+
+## Not Supported Yet
+
+- PPS Status messages
+- source mode policy
+- DRP policy
+- event system
+- packet trace/history buffer
+- richer high-level profile layer
+- a full USB-PD stack beyond the current sink negotiation path

@@ -105,6 +105,21 @@ struct SourceCapabilities
   uint8_t count = 0;
 };
 
+struct TxResult
+{
+  bool payloadBuilt = false;
+  bool frameBuilt = false;
+  bool flushed = false;
+  bool prepared = false;
+  bool written = false;
+  bool started = false;
+  bool debugRead = false;
+  bool ok = false;
+  bool usedTxOnToken = false;
+  size_t frameSize = 0;
+  DebugRegisters after{};
+};
+
 struct FixedSupplyPdo
 {
   uint16_t voltageMv = 5000;

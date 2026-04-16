@@ -27,6 +27,12 @@ enum Current : uint8_t
   Current3A0,
 };
 
+enum TransmitStart : uint8_t
+{
+  StartWithControl0,
+  StartWithFifoToken,
+};
+
 struct DeviceId
 {
   uint8_t raw = 0;
@@ -99,6 +105,22 @@ struct Status
   uint8_t bcLevel = 0;
 };
 
+struct DebugRegisters
+{
+  uint8_t switches0 = 0;
+  uint8_t switches1 = 0;
+  uint8_t measure = 0;
+  uint8_t control0 = 0;
+  uint8_t control1 = 0;
+  uint8_t control2 = 0;
+  uint8_t control3 = 0;
+  uint8_t power = 0;
+  uint8_t status0a = 0;
+  uint8_t status1a = 0;
+  uint8_t status0 = 0;
+  uint8_t status1 = 0;
+};
+
 struct Config
 {
   TwoWire *wire = &Wire;
@@ -106,8 +128,10 @@ struct Config
   int8_t interruptPin = -1;
   Mode mode = Sink;
   Current sourceCurrent = UsbDefault;
+  bool enableInternalPullDowns = true;
   bool enableVbusMonitoring = true;
   bool enableSopPrime = false;
   bool enableSopDoublePrime = false;
   bool enableAutoCrc = false;
+  TransmitStart transmitStart = StartWithControl0;
 };

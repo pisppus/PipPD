@@ -22,6 +22,7 @@ public:
   [[nodiscard]] bool flushTxFifo();
   [[nodiscard]] bool enableAutoCrc(bool enabled = true);
   [[nodiscard]] bool sendHardReset();
+  [[nodiscard]] bool prepareTransmit();
   [[nodiscard]] bool writeTxFifo(const uint8_t *data, size_t size);
   [[nodiscard]] bool readRxFifo(uint8_t *data, size_t size);
   [[nodiscard]] bool startTransmit();
@@ -30,6 +31,7 @@ public:
   [[nodiscard]] bool measureVBUS(uint8_t mdac, bool &levelHigh);
   [[nodiscard]] bool scanCC(CCLine line, ThresholdScan &scan, uint8_t maxMdac = 63);
   [[nodiscard]] bool scanVBUS(ThresholdScan &scan, uint8_t maxMdac = 63);
+  [[nodiscard]] bool readDebugRegisters(DebugRegisters &debug);
 
   [[nodiscard]] bool online() const { return online_; }
   [[nodiscard]] bool attached() const { return status_.attached; }
@@ -65,6 +67,7 @@ private:
 
   [[nodiscard]] bool readDeviceIdInternal();
   [[nodiscard]] bool initializeChip();
+  [[nodiscard]] bool configurePdEngine();
   [[nodiscard]] bool applyMode(Mode mode);
   [[nodiscard]] bool applyControl0(bool txStart = false, bool txFlush = false);
   [[nodiscard]] bool applyPdOptions();
@@ -134,4 +137,5 @@ private:
   Status status_{};
   Interrupts interrupts_{};
   bool online_ = false;
+  bool communicationMode_ = false;
 };

@@ -28,7 +28,7 @@ namespace pippd_detail::reg
     constexpr uint8_t kInterrupt = 0x42;
     constexpr uint8_t kFifo = 0x43;
 
-    constexpr uint8_t kPowerToggle = 0x07;
+    constexpr uint8_t kPowerAll = 0x0F;
     constexpr uint8_t kResetSwRes = 0x01;
 
     constexpr uint8_t kSwitches0PuEn2 = 0x80;
@@ -61,6 +61,8 @@ namespace pippd_detail::reg
     constexpr uint8_t kControl2Toggle = 0x01;
 
     constexpr uint8_t kControl3SendHardReset = 0x40;
+    constexpr uint8_t kControl3RetriesShift = 1;
+    constexpr uint8_t kControl3AutoRetry = 0x01;
 
     constexpr uint8_t kStatus0VbusOk = 0x80;
     constexpr uint8_t kStatus0Activity = 0x40;
@@ -100,6 +102,7 @@ namespace pippd_detail::reg
 
     constexpr uint8_t kInterruptBGoodCrcSent = 0x01;
 
+    constexpr uint8_t kTokenTxOn = 0xA1;
     constexpr uint8_t kTokenSync1 = 0x12;
     constexpr uint8_t kTokenSync2 = 0x13;
     constexpr uint8_t kTokenSync3 = 0x1B;

@@ -13,6 +13,7 @@ public:
   [[nodiscard]] bool restartDetection();
   [[nodiscard]] bool stopDetection();
   [[nodiscard]] bool setMode(Mode mode);
+  [[nodiscard]] bool setSpecRevision(SpecRevision revision);
   [[nodiscard]] bool setSourceCurrent(Current current);
 
   [[nodiscard]] bool readInterrupts(Interrupts &interrupts);
@@ -21,6 +22,8 @@ public:
   [[nodiscard]] bool flushRxFifo();
   [[nodiscard]] bool flushTxFifo();
   [[nodiscard]] bool enableAutoCrc(bool enabled = true);
+  [[nodiscard]] bool enableSopPrime(bool enabled = true);
+  [[nodiscard]] bool enableSopDoublePrime(bool enabled = true);
   [[nodiscard]] bool sendHardReset();
   [[nodiscard]] bool prepareTransmit();
   [[nodiscard]] bool writeTxFifo(const uint8_t *data, size_t size);

@@ -81,6 +81,12 @@ bool PipPD::setMode(Mode mode)
   return applyMode(mode);
 }
 
+bool PipPD::setSpecRevision(SpecRevision revision)
+{
+  config_.specRevision = revision;
+  return applyPdOptions();
+}
+
 bool PipPD::setSourceCurrent(Current current)
 {
   config_.sourceCurrent = current;
@@ -117,6 +123,18 @@ bool PipPD::flushTxFifo()
 bool PipPD::enableAutoCrc(bool enabled)
 {
   config_.enableAutoCrc = enabled;
+  return applyPdOptions();
+}
+
+bool PipPD::enableSopPrime(bool enabled)
+{
+  config_.enableSopPrime = enabled;
+  return applyPdOptions();
+}
+
+bool PipPD::enableSopDoublePrime(bool enabled)
+{
+  config_.enableSopDoublePrime = enabled;
   return applyPdOptions();
 }
 
@@ -351,7 +369,7 @@ bool PipPD::applyPdOptions()
     return false;
   }
 
-  auto switches1 = static_cast<uint8_t>(reg::kSwitches1SpecRev20 |
+  auto switches1 = static_cast<uint8_t>(((static_cast<uint8_t>(config_.specRevision) << reg::kSwitches1SpecRevShift) & reg::kSwitches1SpecRevMask) |
                                         (config_.enableAutoCrc ? reg::kSwitches1AutoCrc : 0));
   return writeRegister(reg::kSwitches1, switches1);
 }
@@ -390,7 +408,7 @@ bool PipPD::configureTransmitPath()
     return false;
   }
 
-  auto switches1 = static_cast<uint8_t>(reg::kSwitches1SpecRev20 |
+  auto switches1 = static_cast<uint8_t>(((static_cast<uint8_t>(config_.specRevision) << reg::kSwitches1SpecRevShift) & reg::kSwitches1SpecRevMask) |
                                         (config_.enableAutoCrc ? reg::kSwitches1AutoCrc : 0));
   if (status_.role == Source)
   {

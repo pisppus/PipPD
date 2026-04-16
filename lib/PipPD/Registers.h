@@ -39,7 +39,8 @@ namespace pippd_detail::reg
     constexpr uint8_t kSwitches0Pdwn1 = 0x01;
 
     constexpr uint8_t kSwitches1PowerRole = 0x80;
-    constexpr uint8_t kSwitches1SpecRev20 = 0x20;
+    constexpr uint8_t kSwitches1SpecRevShift = 5;
+    constexpr uint8_t kSwitches1SpecRevMask = 0x60;
     constexpr uint8_t kSwitches1DataRole = 0x10;
     constexpr uint8_t kSwitches1AutoCrc = 0x04;
     constexpr uint8_t kSwitches1TxCc2 = 0x02;

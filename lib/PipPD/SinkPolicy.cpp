@@ -7,6 +7,7 @@ namespace
   constexpr uint32_t kSourceCapsTimeoutMs = 1200;
   constexpr uint32_t kAcceptTimeoutMs = 600;
   constexpr uint32_t kPsRdyTimeoutMs = 1200;
+  constexpr uint32_t kServiceTimeoutMs = 180;
   constexpr uint32_t kErrorRecoveryMs = 120;
   constexpr uint32_t kDetachDebounceMs = 80;
   constexpr uint8_t kMaxRetries = 2;
@@ -97,12 +98,15 @@ bool SinkPolicy::begin(const SinkPreferences &preferences)
 {
   preferences_ = preferences;
   clearNegotiation();
+  clearServiceRequest();
   clearTrace();
   lastError_ = NoError;
+  protocolRevision_ = preferences_.specRevision;
   txMessageId_ = 0;
   retryCount_ = 0;
 
-  if (!phy_.setMode(Sink) ||
+  if (!phy_.setSpecRevision(preferences_.specRevision) ||
+      !phy_.setMode(Sink) ||
       !phy_.enableAutoCrc(true) ||
       !phy_.flushRxFifo() ||
       !phy_.flushTxFifo() ||
@@ -207,6 +211,13 @@ bool SinkPolicy::update()
     }
     break;
 
+  case Ready:
+    if (!handleServiceTimeout(now))
+    {
+      return false;
+    }
+    break;
+
   case ErrorRecovery:
     if (now >= deadlineMs_)
     {
@@ -226,7 +237,6 @@ bool SinkPolicy::update()
   case Idle:
   case Unattached:
   case WaitAttach:
-  case Ready:
     break;
   }
 
@@ -277,7 +287,7 @@ bool SinkPolicy::isPpsRequestValid(const ProgrammableSupplyPdo &pdo,
 
 bool SinkPolicy::requestPps(uint16_t voltageMv, uint16_t currentMa)
 {
-  if (state_ != Ready)
+  if (state_ != Ready || serviceRequest_.type != Pd3ServiceNone)
   {
     setError(Busy);
     return false;
@@ -316,6 +326,22 @@ bool SinkPolicy::requestPps(uint16_t voltageMv, uint16_t currentMa)
             pendingContract_.operatingCurrentMa);
   logContractSummary("queued PPS update", pendingContract_);
   return true;
+}
+
+bool SinkPolicy::requestStatus()
+{
+  return beginServiceRequest(Pd3ServiceStatus);
+}
+
+bool SinkPolicy::requestPpsStatus()
+{
+  if (!isPpsContract())
+  {
+    setError(PpsNotActive);
+    return false;
+  }
+
+  return beginServiceRequest(Pd3ServicePpsStatus);
 }
 
 void SinkPolicy::transitionTo(SinkState nextState)
@@ -362,6 +388,34 @@ void SinkPolicy::clearNegotiation()
   retryCount_ = 0;
   allowPpsSelection_ = true;
   requestKind_ = NoRequest;
+  protocolRevision_ = preferences_.specRevision;
+  (void)phy_.setSpecRevision(protocolRevision_);
+  clearServiceRequest();
+  statusData_ = {};
+  ppsStatusData_ = {};
+  alert_ = {};
+  alertValid_ = false;
+}
+
+void SinkPolicy::clearServiceRequest()
+{
+  serviceRequest_ = {};
+}
+
+void SinkPolicy::setProtocolRevision(SpecRevision revision)
+{
+  if (revision > Rev30)
+  {
+    revision = Rev30;
+  }
+
+  if (protocolRevision_ == revision)
+  {
+    return;
+  }
+
+  protocolRevision_ = revision;
+  (void)phy_.setSpecRevision(revision);
 }
 
 void SinkPolicy::clearTrace()
@@ -412,6 +466,63 @@ void SinkPolicy::printTrace(Stream &stream) const
   }
 }
 
+void SinkPolicy::printPd3Summary(Stream &stream) const
+{
+  stream.println(F("PD 3.x summary:"));
+  stream.printf("  protocol revision: %u\n", static_cast<unsigned>(protocolRevision_) + 1U);
+  stream.printf("  last service: %s (%s)\n",
+                serviceRequestName(lastServiceType_),
+                serviceResultName(lastServiceResult_));
+
+  if (statusData_.valid)
+  {
+    stream.printf("  status: input=0x%02X battery=0x%02X events=0x%02X power=0x%02X%s%s%s\n",
+                  statusData_.presentInput,
+                  statusData_.presentBatteryInput,
+                  statusData_.eventFlags,
+                  statusData_.powerStatus,
+                  statusData_.powerLimited ? " power-limited" : "",
+                  statusData_.sourceInputInvalid ? " source-input-invalid" : "",
+                  statusData_.sourceInputCurrentLimitedByCable ? " cable-current-limit" : "");
+  }
+  else
+  {
+    stream.println(F("  status: none"));
+  }
+
+  if (ppsStatusData_.valid)
+  {
+    stream.printf("  pps status: %umV %umA flags=0x%02X omf=%u ptf=%u%s\n",
+                  ppsStatusData_.outputVoltageMv,
+                  ppsStatusData_.outputCurrentMa,
+                  ppsStatusData_.rawFlags,
+                  ppsStatusData_.operatingMode,
+                  ppsStatusData_.ptf,
+                  ppsStatusData_.currentLimited ? " current-limit" : "");
+  }
+  else
+  {
+    stream.println(F("  pps status: none"));
+  }
+
+  if (alertValid_)
+  {
+    stream.printf("  alert: fixed=0x%X hot=0x%X%s%s%s%s%s%s\n",
+                  alert_.fixedBatteriesChanged,
+                  alert_.hotSwappableBatteriesChanged,
+                  alert_.batteryStatusChangeEvent ? " battery" : "",
+                  alert_.ocpEvent ? " ocp" : "",
+                  alert_.otpEvent ? " otp" : "",
+                  alert_.operatingConditionChange ? " condition" : "",
+                  alert_.sourceInputChange ? " input" : "",
+                  alert_.ovpEvent ? " ovp" : "");
+  }
+  else
+  {
+    stream.println(F("  alert: none"));
+  }
+}
+
 void SinkPolicy::enterErrorRecovery(SinkError error, bool sendHardReset)
 {
   setError(error);
@@ -447,6 +558,11 @@ bool SinkPolicy::refreshPhy()
 
 bool SinkPolicy::handleReceivedMessage(const RxMessage &message)
 {
+  if (message.packetType == PacketSop)
+  {
+    setProtocolRevision(message.packet.header.specRevision);
+  }
+
   logMessage("rx packet token=0x%02X objects=%u type=%u",
              message.rawToken,
              message.packet.header.dataObjectCount,
@@ -495,6 +611,18 @@ bool SinkPolicy::handleActiveStateTimeout(uint32_t now)
   default:
     return true;
   }
+}
+
+bool SinkPolicy::handleServiceTimeout(uint32_t now)
+{
+  if (serviceRequest_.type == Pd3ServiceNone || serviceRequest_.deadlineMs == 0 || now < serviceRequest_.deadlineMs)
+  {
+    return true;
+  }
+
+  pushTrace(TraceServiceFailure, NoError, static_cast<uint8_t>(serviceRequest_.type));
+  completeServiceRequest(Pd3ServiceResultTimeout, "timeout");
+  return true;
 }
 
 bool SinkPolicy::handleDetach(const Status &status, uint32_t now)
@@ -561,6 +689,81 @@ bool SinkPolicy::handleRequestSendFailure()
   }
 
   return recoverOrRetrySourceCaps(RequestTransmitFailed);
+}
+
+bool SinkPolicy::beginServiceRequest(Pd3ServiceRequestType type)
+{
+  if (state_ != Ready || requestKind_ != NoRequest || serviceRequest_.type != Pd3ServiceNone)
+  {
+    lastServiceType_ = type;
+    lastServiceResult_ = Pd3ServiceResultBusy;
+    setError(Busy);
+    return false;
+  }
+
+  if (type == Pd3ServicePpsStatus && !isPpsContract())
+  {
+    setError(PpsNotActive);
+    return false;
+  }
+
+  PdPacket packet{};
+  if (!buildServiceRequestPacket(type, packet))
+  {
+    return false;
+  }
+
+  pushTrace(type == Pd3ServiceStatus ? TraceGetStatusSent : TraceGetPpsStatusSent);
+  logMessage("tx %s", serviceRequestName(type));
+
+  TxResult tx;
+  if (!protocol_.transmitSop(packet, tx))
+  {
+    logMessage("tx %s failed build=%u flush=%u prep=%u write=%u start=%u",
+               serviceRequestName(type),
+               tx.frameBuilt,
+               tx.flushed,
+               tx.prepared,
+               tx.written,
+               tx.started);
+    lastServiceType_ = type;
+    lastServiceResult_ = Pd3ServiceResultNone;
+    return false;
+  }
+
+  txMessageId_ = static_cast<uint8_t>((txMessageId_ + 1) & 0x07U);
+  serviceRequest_.type = type;
+  serviceRequest_.deadlineMs = millis() + kServiceTimeoutMs;
+  lastServiceType_ = type;
+  lastServiceResult_ = Pd3ServiceResultPending;
+  return true;
+}
+
+bool SinkPolicy::buildServiceRequestPacket(Pd3ServiceRequestType type, PdPacket &packet) const
+{
+  packet = {};
+  packet.header.extended = false;
+  packet.header.dataObjectCount = 0;
+  packet.header.messageId = txMessageId_ & 0x07U;
+  packet.header.powerRole = false;
+  packet.header.specRevision = protocolRevision_;
+  packet.header.dataRole = false;
+  packet.header.messageType = static_cast<uint8_t>(type == Pd3ServiceStatus ? CtrlGetStatus : CtrlGetPpsStatus);
+  packet.header.isDataMessage = false;
+  return true;
+}
+
+void SinkPolicy::completeServiceRequest(Pd3ServiceResult result, const char *reason)
+{
+  const auto activeType = serviceRequest_.type == Pd3ServiceNone ? lastServiceType_ : serviceRequest_.type;
+  if (reason != nullptr)
+  {
+    logMessage("%s: %s", serviceRequestName(activeType), reason);
+  }
+
+  lastServiceType_ = activeType;
+  lastServiceResult_ = result;
+  clearServiceRequest();
 }
 
 bool SinkPolicy::recoverOrRetrySourceCaps(SinkError terminalError)
@@ -749,6 +952,12 @@ bool SinkPolicy::handleControlMessage(const PdPacket &packet)
   case CtrlReject:
     logMessage("rx Reject");
     pushTrace(TraceReject);
+    if (serviceRequest_.type != Pd3ServiceNone)
+    {
+      pushTrace(TraceServiceFailure, NoError, static_cast<uint8_t>(serviceRequest_.type));
+      completeServiceRequest(Pd3ServiceResultNotSupported, "rejected");
+      break;
+    }
     if (requestKind_ == PpsUpdateRequest)
     {
       (void)finishPpsUpdateFailure(PpsUpdateRejected, "PPS update rejected, keeping previous contract");
@@ -766,6 +975,12 @@ bool SinkPolicy::handleControlMessage(const PdPacket &packet)
   case CtrlWait:
     logMessage("rx Wait");
     pushTrace(TraceWait);
+    if (serviceRequest_.type != Pd3ServiceNone)
+    {
+      pushTrace(TraceServiceFailure, NoError, static_cast<uint8_t>(serviceRequest_.type));
+      completeServiceRequest(Pd3ServiceResultBusy, "wait");
+      break;
+    }
     if (requestKind_ == PpsUpdateRequest)
     {
       (void)finishPpsUpdateFailure(RequestWait, "PPS update got Wait, keeping previous contract");
@@ -778,6 +993,15 @@ bool SinkPolicy::handleControlMessage(const PdPacket &packet)
     }
 
     enterErrorRecovery(RequestWait, false);
+    break;
+
+  case CtrlNotSupported:
+    logMessage("rx Not_Supported");
+    if (serviceRequest_.type != Pd3ServiceNone)
+    {
+      pushTrace(TraceServiceFailure, NoError, static_cast<uint8_t>(serviceRequest_.type));
+      completeServiceRequest(Pd3ServiceResultNotSupported, "not-supported");
+    }
     break;
 
   case CtrlSoftReset:
@@ -795,6 +1019,48 @@ bool SinkPolicy::handleControlMessage(const PdPacket &packet)
 
 bool SinkPolicy::handleDataMessage(const PdPacket &packet)
 {
+  if (Protocol::isAlertMessage(packet))
+  {
+    alert_ = Protocol::parseAlertDataObject(packet.objects[0]);
+    alertValid_ = true;
+    pushTrace(TraceAlertReceived);
+    logMessage("rx Alert ocp=%s otp=%s ovp=%s input=%s battery=%s",
+               alert_.ocpEvent ? "yes" : "no",
+               alert_.otpEvent ? "yes" : "no",
+               alert_.ovpEvent ? "yes" : "no",
+               alert_.sourceInputChange ? "yes" : "no",
+               alert_.batteryStatusChangeEvent ? "yes" : "no");
+    return true;
+  }
+
+  if (serviceRequest_.type == Pd3ServiceStatus && Protocol::isStatusMessage(packet))
+  {
+    if (!Protocol::extractStatusData(packet, statusData_))
+    {
+      pushTrace(TraceServiceFailure, NoError, static_cast<uint8_t>(serviceRequest_.type));
+      completeServiceRequest(Pd3ServiceResultParseError, "status parse failed");
+      return true;
+    }
+
+    pushTrace(TraceStatusReceived);
+    completeServiceRequest(Pd3ServiceResultSuccess, "status received");
+    return true;
+  }
+
+  if (serviceRequest_.type == Pd3ServicePpsStatus && Protocol::isPpsStatusMessage(packet))
+  {
+    if (!Protocol::extractPpsStatusData(packet, ppsStatusData_))
+    {
+      pushTrace(TraceServiceFailure, NoError, static_cast<uint8_t>(serviceRequest_.type));
+      completeServiceRequest(Pd3ServiceResultParseError, "PPS status parse failed");
+      return true;
+    }
+
+    pushTrace(TracePpsStatusReceived);
+    completeServiceRequest(Pd3ServiceResultSuccess, "PPS status received");
+    return true;
+  }
+
   if (!Protocol::isSourceCapabilities(packet))
   {
     return true;
@@ -1044,7 +1310,7 @@ bool SinkPolicy::buildControlPacket(ControlMessageType type, PdPacket &packet) c
   packet.header.dataObjectCount = 0;
   packet.header.messageId = txMessageId_ & 0x07U;
   packet.header.powerRole = false;
-  packet.header.specRevision = Rev20;
+  packet.header.specRevision = protocolRevision_;
   packet.header.dataRole = false;
   packet.header.messageType = static_cast<uint8_t>(type);
   packet.header.isDataMessage = false;
@@ -1063,7 +1329,7 @@ bool SinkPolicy::buildRequestPacket(PdPacket &packet) const
   packet.header.dataObjectCount = 1;
   packet.header.messageId = txMessageId_ & 0x07U;
   packet.header.powerRole = false;
-  packet.header.specRevision = Rev20;
+  packet.header.specRevision = protocolRevision_;
   packet.header.dataRole = false;
   packet.header.messageType = DataRequest;
   packet.header.isDataMessage = true;
@@ -1284,6 +1550,44 @@ const char *SinkPolicy::requestKindName(RequestKind kind)
   return "unknown";
 }
 
+const char *SinkPolicy::serviceRequestName(Pd3ServiceRequestType type)
+{
+  switch (type)
+  {
+  case Pd3ServiceNone:
+    return "none";
+  case Pd3ServiceStatus:
+    return "Get_Status";
+  case Pd3ServicePpsStatus:
+    return "Get_PPS_Status";
+  }
+
+  return "unknown";
+}
+
+const char *SinkPolicy::serviceResultName(Pd3ServiceResult result)
+{
+  switch (result)
+  {
+  case Pd3ServiceResultNone:
+    return "none";
+  case Pd3ServiceResultPending:
+    return "pending";
+  case Pd3ServiceResultSuccess:
+    return "success";
+  case Pd3ServiceResultNotSupported:
+    return "not-supported";
+  case Pd3ServiceResultBusy:
+    return "busy";
+  case Pd3ServiceResultTimeout:
+    return "timeout";
+  case Pd3ServiceResultParseError:
+    return "parse-error";
+  }
+
+  return "unknown";
+}
+
 const char *SinkPolicy::traceEventName(SinkTraceEventType type)
 {
   switch (type)
@@ -1332,6 +1636,18 @@ const char *SinkPolicy::traceEventName(SinkTraceEventType type)
     return "RecoveryEnter";
   case TraceErrorRecoveryExit:
     return "RecoveryExit";
+  case TraceGetStatusSent:
+    return "GetStatus";
+  case TraceStatusReceived:
+    return "StatusRx";
+  case TraceGetPpsStatusSent:
+    return "GetPpsStatus";
+  case TracePpsStatusReceived:
+    return "PpsStatusRx";
+  case TraceAlertReceived:
+    return "AlertRx";
+  case TraceServiceFailure:
+    return "ServiceFail";
   }
 
   return "Unknown";

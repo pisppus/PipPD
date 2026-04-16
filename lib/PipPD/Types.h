@@ -33,6 +33,13 @@ enum TransmitStart : uint8_t
   StartWithFifoToken,
 };
 
+enum SpecRevision : uint8_t
+{
+  Rev10 = 0,
+  Rev20 = 1,
+  Rev30 = 2,
+};
+
 struct DeviceId
 {
   uint8_t raw = 0;
@@ -127,6 +134,7 @@ struct Config
   uint8_t i2cAddress = 0x22;
   int8_t interruptPin = -1;
   Mode mode = Sink;
+  SpecRevision specRevision = Rev30;
   Current sourceCurrent = UsbDefault;
   bool enableInternalPullDowns = true;
   bool enableVbusMonitoring = true;

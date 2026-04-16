@@ -73,6 +73,12 @@ enum SinkTraceEventType : uint8_t
   TraceRetry,
   TraceErrorRecoveryEnter,
   TraceErrorRecoveryExit,
+  TraceGetStatusSent,
+  TraceStatusReceived,
+  TraceGetPpsStatusSent,
+  TracePpsStatusReceived,
+  TraceAlertReceived,
+  TraceServiceFailure,
 };
 
 enum SupplyPreference : uint8_t
@@ -90,6 +96,7 @@ enum PowerPreference : uint8_t
 
 struct SinkPreferences
 {
+  SpecRevision specRevision = Rev30;
   uint16_t minVoltageMv = 5000;
   uint16_t maxVoltageMv = 20000;
   uint16_t preferredVoltageMv = 0;
@@ -128,6 +135,24 @@ struct SinkTraceEvent
   uint16_t currentMa = 0;
 };
 
+enum Pd3ServiceRequestType : uint8_t
+{
+  Pd3ServiceNone = 0,
+  Pd3ServiceStatus,
+  Pd3ServicePpsStatus,
+};
+
+enum Pd3ServiceResult : uint8_t
+{
+  Pd3ServiceResultNone = 0,
+  Pd3ServiceResultPending,
+  Pd3ServiceResultSuccess,
+  Pd3ServiceResultNotSupported,
+  Pd3ServiceResultBusy,
+  Pd3ServiceResultTimeout,
+  Pd3ServiceResultParseError,
+};
+
 class SinkPolicy
 {
 public:
@@ -140,6 +165,8 @@ public:
   [[nodiscard]] bool update();
   [[nodiscard]] bool evaluateSourceCapabilities(const SourceCapabilities &caps, SinkContract &contract);
   [[nodiscard]] bool requestPps(uint16_t voltageMv, uint16_t currentMa = 0);
+  [[nodiscard]] bool requestStatus();
+  [[nodiscard]] bool requestPpsStatus();
   [[nodiscard]] static bool isPpsRequestValid(const ProgrammableSupplyPdo &pdo,
                                               uint16_t voltageMv,
                                               uint16_t currentMa,
@@ -152,12 +179,23 @@ public:
   [[nodiscard]] SinkError lastError() const { return lastError_; }
   [[nodiscard]] const SinkPreferences &preferences() const { return preferences_; }
   [[nodiscard]] const SourceCapabilities &sourceCapabilities() const { return sourceCapabilities_; }
+  [[nodiscard]] Pd3ServiceRequestType activeServiceRequest() const { return serviceRequest_.type; }
+  [[nodiscard]] Pd3ServiceRequestType lastServiceType() const { return lastServiceType_; }
+  [[nodiscard]] Pd3ServiceResult lastServiceResult() const { return lastServiceResult_; }
+  [[nodiscard]] bool hasStatusData() const { return statusData_.valid; }
+  [[nodiscard]] const StatusDataBlock &statusData() const { return statusData_; }
+  [[nodiscard]] bool hasPpsStatusData() const { return ppsStatusData_.valid; }
+  [[nodiscard]] const PpsStatusDataBlock &ppsStatusData() const { return ppsStatusData_; }
+  [[nodiscard]] bool hasAlert() const { return alertValid_; }
+  [[nodiscard]] const AlertDataObject &alert() const { return alert_; }
+  void clearAlert() { alertValid_ = false; }
   [[nodiscard]] uint8_t retryCount() const { return retryCount_; }
   void clearTrace();
   [[nodiscard]] size_t traceCount() const { return traceCount_; }
   [[nodiscard]] size_t traceCapacity() const { return kTraceCapacity; }
   [[nodiscard]] bool traceEvent(size_t index, SinkTraceEvent &event) const;
   void printTrace(Stream &stream) const;
+  void printPd3Summary(Stream &stream) const;
 
 private:
   struct FixedSelection
@@ -191,6 +229,8 @@ private:
   void transitionTo(SinkState nextState);
   void setError(SinkError error);
   void clearNegotiation();
+  void clearServiceRequest();
+  void setProtocolRevision(SpecRevision revision);
   void enterErrorRecovery(SinkError error, bool sendHardReset);
 
   [[nodiscard]] bool refreshPhy();
@@ -198,6 +238,7 @@ private:
   [[nodiscard]] bool handleControlMessage(const PdPacket &packet);
   [[nodiscard]] bool handleDataMessage(const PdPacket &packet);
   [[nodiscard]] bool handleActiveStateTimeout(uint32_t now);
+  [[nodiscard]] bool handleServiceTimeout(uint32_t now);
   [[nodiscard]] bool handleDetach(const Status &status, uint32_t now);
   [[nodiscard]] bool handleRx(const Status &status);
   [[nodiscard]] bool handleCapabilitySelectionFailure();
@@ -206,6 +247,9 @@ private:
   [[nodiscard]] bool recoverOrRetryRequest(SinkError terminalError);
   [[nodiscard]] bool finishPpsUpdateFailure(SinkError error, const char *reason);
   [[nodiscard]] bool beginPpsFallback(const char *reason);
+  [[nodiscard]] bool beginServiceRequest(Pd3ServiceRequestType type);
+  [[nodiscard]] bool buildServiceRequestPacket(Pd3ServiceRequestType type, PdPacket &packet) const;
+  void completeServiceRequest(Pd3ServiceResult result, const char *reason = nullptr);
   void applyPendingContract();
   void logContractSummary(const char *prefix, const SinkContract &contract) const;
   void logRecovery(SinkError error, bool sendHardReset) const;
@@ -229,6 +273,8 @@ private:
   [[nodiscard]] bool isBetterFixedChoice(const FixedSelection &candidate, const FixedSelection &current) const;
   [[nodiscard]] static bool isBetterPpsChoice(const PpsSelection &candidate, const PpsSelection &current, PowerPreference preference);
   [[nodiscard]] static const char *requestKindName(RequestKind kind);
+  [[nodiscard]] static const char *serviceRequestName(Pd3ServiceRequestType type);
+  [[nodiscard]] static const char *serviceResultName(Pd3ServiceResult result);
   [[nodiscard]] static const char *traceEventName(SinkTraceEventType type);
 
   void logMessage(const char *format, ...) const;
@@ -242,6 +288,7 @@ private:
   Stream *logStream_ = nullptr;
   SinkState state_ = Idle;
   SinkError lastError_ = NoError;
+  SpecRevision protocolRevision_ = Rev30;
   uint8_t txMessageId_ = 0;
   uint8_t retryCount_ = 0;
   uint32_t deadlineMs_ = 0;
@@ -249,6 +296,17 @@ private:
   bool sourceCapabilitiesValid_ = false;
   bool allowPpsSelection_ = true;
   RequestKind requestKind_ = NoRequest;
+  struct ServiceRequest
+  {
+    Pd3ServiceRequestType type = Pd3ServiceNone;
+    uint32_t deadlineMs = 0;
+  } serviceRequest_{};
+  Pd3ServiceRequestType lastServiceType_ = Pd3ServiceNone;
+  Pd3ServiceResult lastServiceResult_ = Pd3ServiceResultNone;
+  StatusDataBlock statusData_{};
+  PpsStatusDataBlock ppsStatusData_{};
+  AlertDataObject alert_{};
+  bool alertValid_ = false;
   static constexpr size_t kTraceCapacity = 16;
   SinkTraceEvent trace_[kTraceCapacity]{};
   size_t traceHead_ = 0;

@@ -7,9 +7,11 @@ namespace
   using namespace pippd_detail;
 
   constexpr size_t kHeaderSize = 2;
+  constexpr size_t kExtendedHeaderSize = 2;
   constexpr size_t kObjectSize = 4;
   constexpr size_t kMaxObjects = 7;
   constexpr size_t kMaxPayloadSize = kHeaderSize + (kMaxObjects * kObjectSize);
+  constexpr size_t kMaxExtendedDataSize = (kMaxObjects * kObjectSize) - kExtendedHeaderSize;
   constexpr size_t kSopTokenCount = 4;
   constexpr size_t kTrailerTokenCount = 2;
   constexpr size_t kRxCrcSize = 4;
@@ -19,6 +21,7 @@ namespace
   constexpr uint8_t kRxTokenSopDoublePrime = 0xA0;
   constexpr uint8_t kRxTokenSopPrimeDebug = 0x80;
   constexpr uint8_t kRxTokenSopDoublePrimeDebug = 0x60;
+  constexpr uint16_t kUsbPdSid = 0xFF00;
 
 }
 
@@ -47,6 +50,24 @@ MessageHeader Protocol::decodeHeader(uint16_t rawHeader)
   };
 }
 
+uint16_t Protocol::encodeExtendedHeader(const ExtendedHeader &header)
+{
+  return static_cast<uint16_t>((header.chunked ? 1U : 0U) << 15) |
+         static_cast<uint16_t>((header.chunkNumber & 0x0FU) << 11) |
+         static_cast<uint16_t>((header.requestChunk ? 1U : 0U) << 10) |
+         static_cast<uint16_t>(header.dataSize & 0x01FFU);
+}
+
+ExtendedHeader Protocol::decodeExtendedHeader(uint16_t rawHeader)
+{
+  return {
+      .chunked = ((rawHeader >> 15) & 0x01U) != 0,
+      .chunkNumber = static_cast<uint8_t>((rawHeader >> 11) & 0x0FU),
+      .requestChunk = ((rawHeader >> 10) & 0x01U) != 0,
+      .dataSize = static_cast<uint16_t>(rawHeader & 0x01FFU),
+  };
+}
+
 ControlMessageType Protocol::controlType(const PdPacket &packet)
 {
   return static_cast<ControlMessageType>(packet.header.messageType);
@@ -57,9 +78,85 @@ DataMessageType Protocol::dataType(const PdPacket &packet)
   return static_cast<DataMessageType>(packet.header.messageType);
 }
 
+ExtendedMessageType Protocol::extendedType(const PdPacket &packet)
+{
+  return static_cast<ExtendedMessageType>(packet.header.messageType);
+}
+
 PowerDataObjectType Protocol::pdoType(uint32_t rawPdo)
 {
   return static_cast<PowerDataObjectType>((rawPdo >> 30) & 0x03U);
+}
+
+uint32_t Protocol::makeStructuredVdmHeader(const StructuredVdmHeader &header)
+{
+  return (static_cast<uint32_t>(header.vendorId) << 16) |
+         (1UL << 15) |
+         ((static_cast<uint32_t>(header.version) & 0x03U) << 13) |
+         ((static_cast<uint32_t>(header.objectPosition) & 0x07U) << 8) |
+         ((static_cast<uint32_t>(header.commandType) & 0x03U) << 6) |
+         (static_cast<uint32_t>(header.command) & 0x1FU);
+}
+
+StructuredVdmHeader Protocol::parseStructuredVdmHeader(uint32_t rawHeader)
+{
+  return {
+      .vendorId = static_cast<uint16_t>((rawHeader >> 16) & 0xFFFFU),
+      .version = static_cast<StructuredVdmVersion>((rawHeader >> 13) & 0x03U),
+      .objectPosition = static_cast<uint8_t>((rawHeader >> 8) & 0x07U),
+      .commandType = static_cast<StructuredVdmCommandType>((rawHeader >> 6) & 0x03U),
+      .command = static_cast<StructuredVdmCommand>(rawHeader & 0x1FU),
+  };
+}
+
+IdHeaderVdo Protocol::parseIdHeaderVdo(uint32_t rawVdo)
+{
+  return {
+      .vendorId = static_cast<uint16_t>(rawVdo & 0xFFFFU),
+      .productType = static_cast<CableProductType>((rawVdo >> 27) & 0x07U),
+      .usbHostCapable = ((rawVdo >> 31) & 0x01U) != 0,
+      .usbDeviceCapable = ((rawVdo >> 30) & 0x01U) != 0,
+      .modalOperationSupported = ((rawVdo >> 26) & 0x01U) != 0,
+  };
+}
+
+CertStatVdo Protocol::parseCertStatVdo(uint32_t rawVdo)
+{
+  return {
+      .xid = rawVdo,
+  };
+}
+
+ProductVdo Protocol::parseProductVdo(uint32_t rawVdo)
+{
+  return {
+      .productId = static_cast<uint16_t>((rawVdo >> 16) & 0xFFFFU),
+      .bcdDevice = static_cast<uint16_t>(rawVdo & 0xFFFFU),
+  };
+}
+
+CableVdo Protocol::parseCableVdo(uint32_t rawVdo, CableProductType productType)
+{
+  CableVdo cable{};
+  cable.hardwareVersion = static_cast<uint8_t>((rawVdo >> 28) & 0x0FU);
+  cable.firmwareVersion = static_cast<uint8_t>((rawVdo >> 24) & 0x0FU);
+  cable.cableLatency = static_cast<uint8_t>((rawVdo >> 13) & 0x0FU);
+  cable.terminationType = static_cast<uint8_t>((rawVdo >> 11) & 0x03U);
+  cable.currentCapability = static_cast<CableCurrentCapability>((rawVdo >> 5) & 0x03U);
+  cable.usbSpeed = static_cast<CableUsbSpeed>(rawVdo & 0x07U);
+
+  if (productType == CableProductTypeActive)
+  {
+    cable.maximumVbusVoltage = static_cast<uint8_t>((rawVdo >> 9) & 0x03U);
+    cable.sopDoublePrimeControllerPresent = ((rawVdo >> 3) & 0x01U) != 0;
+  }
+  else
+  {
+    cable.maximumVbusVoltage = static_cast<uint8_t>((rawVdo >> 9) & 0x03U);
+    cable.sopDoublePrimeControllerPresent = ((rawVdo >> 3) & 0x01U) != 0;
+  }
+
+  return cable;
 }
 
 uint32_t Protocol::makeFixedSourcePdo(const FixedSupplyPdo &pdo)
@@ -157,6 +254,129 @@ PpsRequestDataObject Protocol::parsePpsRequest(uint32_t rawRdo)
   };
 }
 
+uint32_t Protocol::makeAlertDataObject(const AlertDataObject &alert)
+{
+  return (static_cast<uint32_t>(alert.fixedBatteriesChanged & 0x0FU) << 24) |
+         (static_cast<uint32_t>(alert.hotSwappableBatteriesChanged & 0x0FU) << 20) |
+         (static_cast<uint32_t>(alert.batteryStatusChangeEvent) << 15) |
+         (static_cast<uint32_t>(alert.ocpEvent) << 14) |
+         (static_cast<uint32_t>(alert.otpEvent) << 13) |
+         (static_cast<uint32_t>(alert.operatingConditionChange) << 12) |
+         (static_cast<uint32_t>(alert.sourceInputChange) << 11) |
+         (static_cast<uint32_t>(alert.ovpEvent) << 10);
+}
+
+AlertDataObject Protocol::parseAlertDataObject(uint32_t rawAdo)
+{
+  return {
+      .fixedBatteriesChanged = static_cast<uint8_t>((rawAdo >> 24) & 0x0FU),
+      .hotSwappableBatteriesChanged = static_cast<uint8_t>((rawAdo >> 20) & 0x0FU),
+      .batteryStatusChangeEvent = ((rawAdo >> 15) & 0x01U) != 0,
+      .ocpEvent = ((rawAdo >> 14) & 0x01U) != 0,
+      .otpEvent = ((rawAdo >> 13) & 0x01U) != 0,
+      .operatingConditionChange = ((rawAdo >> 12) & 0x01U) != 0,
+      .sourceInputChange = ((rawAdo >> 11) & 0x01U) != 0,
+      .ovpEvent = ((rawAdo >> 10) & 0x01U) != 0,
+  };
+}
+
+bool Protocol::buildStatusData(StatusDataBlock status, PdPacket &packet, const MessageHeader &header)
+{
+  packet = {};
+  packet.header = header;
+  packet.header.extended = true;
+  packet.header.isDataMessage = true;
+  packet.header.messageType = ExtStatus;
+  packet.extendedHeader.chunked = false;
+  packet.extendedHeader.chunkNumber = 0;
+  packet.extendedHeader.requestChunk = false;
+  packet.extendedHeader.dataSize = 6;
+  packet.extendedDataSize = 6;
+  packet.extendedData[0] = status.internalTemperaturePresent ? status.internalTemperatureC : 0;
+  packet.extendedData[1] = status.presentInput;
+  packet.extendedData[2] = status.presentBatteryInput;
+  packet.extendedData[3] = status.eventFlags;
+  packet.extendedData[4] = status.temperatureStatus;
+  packet.extendedData[5] = status.powerStatus;
+  return true;
+}
+
+bool Protocol::extractStatusData(const PdPacket &packet, StatusDataBlock &status)
+{
+  if (!isStatusMessage(packet) ||
+      packet.extendedHeader.chunked ||
+      packet.extendedHeader.requestChunk ||
+      packet.extendedHeader.dataSize < 6 ||
+      packet.extendedDataSize < 6)
+  {
+    return false;
+  }
+
+  status = {};
+  status.valid = true;
+  status.internalTemperaturePresent = packet.extendedData[0] != 0;
+  status.internalTemperatureC = packet.extendedData[0];
+  status.presentInput = packet.extendedData[1];
+  status.presentBatteryInput = packet.extendedData[2];
+  status.eventFlags = packet.extendedData[3];
+  status.temperatureStatus = packet.extendedData[4];
+  status.powerStatus = packet.extendedData[5];
+  status.batteryStatusChangeEvent = (status.eventFlags & 0x80U) != 0;
+  status.ocpEvent = (status.eventFlags & 0x40U) != 0;
+  status.otpEvent = (status.eventFlags & 0x20U) != 0;
+  status.operatingConditionChange = (status.eventFlags & 0x10U) != 0;
+  status.sourceInputChange = (status.eventFlags & 0x08U) != 0;
+  status.ovpEvent = (status.eventFlags & 0x04U) != 0;
+  status.powerLimited = (status.powerStatus & 0x02U) != 0;
+  status.sourceInputInvalid = (status.powerStatus & 0x04U) != 0;
+  status.sourceInputCurrentLimitedByCable = (status.powerStatus & 0x08U) != 0;
+  return true;
+}
+
+bool Protocol::buildPpsStatusData(PpsStatusDataBlock status, PdPacket &packet, const MessageHeader &header)
+{
+  packet = {};
+  packet.header = header;
+  packet.header.extended = true;
+  packet.header.isDataMessage = true;
+  packet.header.messageType = ExtPpsStatus;
+  packet.extendedHeader.chunked = false;
+  packet.extendedHeader.chunkNumber = 0;
+  packet.extendedHeader.requestChunk = false;
+  packet.extendedHeader.dataSize = 4;
+  packet.extendedDataSize = 4;
+  const auto voltageSteps = static_cast<uint16_t>(status.outputVoltageMv / 20U);
+  packet.extendedData[0] = static_cast<uint8_t>(voltageSteps & 0xFFU);
+  packet.extendedData[1] = static_cast<uint8_t>((voltageSteps >> 8) & 0xFFU);
+  packet.extendedData[2] = static_cast<uint8_t>((status.outputCurrentMa / 50U) & 0xFFU);
+  packet.extendedData[3] = status.rawFlags;
+  return true;
+}
+
+bool Protocol::extractPpsStatusData(const PdPacket &packet, PpsStatusDataBlock &status)
+{
+  if (!isPpsStatusMessage(packet) ||
+      packet.extendedHeader.chunked ||
+      packet.extendedHeader.requestChunk ||
+      packet.extendedHeader.dataSize < 4 ||
+      packet.extendedDataSize < 4)
+  {
+    return false;
+  }
+
+  const auto voltageSteps = static_cast<uint16_t>(packet.extendedData[0] |
+                                                  (static_cast<uint16_t>(packet.extendedData[1]) << 8));
+  status = {};
+  status.valid = true;
+  status.outputVoltageMv = static_cast<uint16_t>(voltageSteps * 20U);
+  status.outputCurrentMa = static_cast<uint16_t>(packet.extendedData[2] * 50U);
+  status.rawFlags = packet.extendedData[3];
+  status.operatingMode = static_cast<uint8_t>((status.rawFlags >> 6) & 0x03U);
+  status.ptf = static_cast<uint8_t>((status.rawFlags >> 3) & 0x07U);
+  status.currentLimited = (status.rawFlags & 0x04U) != 0;
+  return true;
+}
+
 PacketType Protocol::decodePacketType(uint8_t token)
 {
   switch (token & kRxTokenMask)
@@ -176,6 +396,21 @@ PacketType Protocol::decodePacketType(uint8_t token)
   }
 }
 
+PacketType Protocol::targetToPacketType(PacketTarget target)
+{
+  switch (target)
+  {
+  case TargetSop:
+    return PacketSop;
+  case TargetSopPrime:
+    return PacketSopPrime;
+  case TargetSopDoublePrime:
+    return PacketSopDoublePrime;
+  }
+
+  return PacketUnknown;
+}
+
 bool Protocol::isControlMessage(const PdPacket &packet)
 {
   return packet.header.dataObjectCount == 0;
@@ -186,9 +421,48 @@ bool Protocol::isDataMessage(const PdPacket &packet)
   return packet.header.dataObjectCount != 0;
 }
 
+bool Protocol::isExtendedMessage(const PdPacket &packet)
+{
+  return packet.header.extended;
+}
+
+bool Protocol::isVendorDefinedMessage(const PdPacket &packet)
+{
+  return isDataMessage(packet) && dataType(packet) == DataVendorDefined;
+}
+
+bool Protocol::isStructuredVdmMessage(const PdPacket &packet)
+{
+  if (!isVendorDefinedMessage(packet) || packet.header.dataObjectCount == 0)
+  {
+    return false;
+  }
+
+  const auto header = packet.objects[0];
+  return ((header >> 15) & 0x01U) != 0 && ((header >> 16) & 0xFFFFU) == kUsbPdSid;
+}
+
 bool Protocol::isSourceCapabilities(const PdPacket &packet)
 {
   return isDataMessage(packet) && dataType(packet) == DataSourceCapabilities;
+}
+
+bool Protocol::isAlertMessage(const PdPacket &packet)
+{
+  return isDataMessage(packet) &&
+         !isExtendedMessage(packet) &&
+         dataType(packet) == DataAlert &&
+         packet.header.dataObjectCount == 1;
+}
+
+bool Protocol::isStatusMessage(const PdPacket &packet)
+{
+  return isExtendedMessage(packet) && extendedType(packet) == ExtStatus;
+}
+
+bool Protocol::isPpsStatusMessage(const PdPacket &packet)
+{
+  return isExtendedMessage(packet) && extendedType(packet) == ExtPpsStatus;
 }
 
 bool Protocol::extractSourceCapabilities(const PdPacket &packet, SourceCapabilities &caps)
@@ -211,24 +485,52 @@ bool Protocol::extractSourceCapabilities(const PdPacket &packet, SourceCapabilit
 
 bool Protocol::buildPayload(const PdPacket &packet, uint8_t *buffer, size_t bufferSize, size_t &payloadSize)
 {
-  if (buffer == nullptr || packet.header.dataObjectCount > kMaxObjects)
+  if (buffer == nullptr)
   {
     return false;
   }
 
-  payloadSize = kHeaderSize + (static_cast<size_t>(packet.header.dataObjectCount) * kObjectSize);
+  PdPacket normalized = packet;
+  if (packet.header.extended)
+  {
+    if (packet.extendedHeader.dataSize > kMaxExtendedDataSize ||
+        packet.extendedDataSize < packet.extendedHeader.dataSize)
+    {
+      return false;
+    }
+
+    const auto extendedBytes = static_cast<size_t>(kExtendedHeaderSize + packet.extendedHeader.dataSize);
+    normalized.header.dataObjectCount = static_cast<uint8_t>((extendedBytes + (kObjectSize - 1)) / kObjectSize);
+  }
+  else if (packet.header.dataObjectCount > kMaxObjects)
+  {
+    return false;
+  }
+
+  payloadSize = kHeaderSize + (static_cast<size_t>(normalized.header.dataObjectCount) * kObjectSize);
   if (bufferSize < payloadSize)
   {
     return false;
   }
 
-  const auto header = encodeHeader(packet.header);
+  memset(buffer, 0, payloadSize);
+
+  const auto header = encodeHeader(normalized.header);
   buffer[0] = static_cast<uint8_t>(header & 0xFFU);
   buffer[1] = static_cast<uint8_t>((header >> 8) & 0xFFU);
 
-  for (uint8_t index = 0; index < packet.header.dataObjectCount; ++index)
+  if (normalized.header.extended)
   {
-    const auto object = packet.objects[index];
+    const auto extendedHeader = encodeExtendedHeader(packet.extendedHeader);
+    buffer[2] = static_cast<uint8_t>(extendedHeader & 0xFFU);
+    buffer[3] = static_cast<uint8_t>((extendedHeader >> 8) & 0xFFU);
+    memcpy(buffer + kHeaderSize + kExtendedHeaderSize, packet.extendedData, packet.extendedHeader.dataSize);
+    return true;
+  }
+
+  for (uint8_t index = 0; index < normalized.header.dataObjectCount; ++index)
+  {
+    const auto object = normalized.objects[index];
     const auto offset = kHeaderSize + (static_cast<size_t>(index) * kObjectSize);
     buffer[offset + 0] = static_cast<uint8_t>(object & 0xFFU);
     buffer[offset + 1] = static_cast<uint8_t>((object >> 8) & 0xFFU);
@@ -255,6 +557,36 @@ bool Protocol::parsePayload(const uint8_t *payload, size_t payloadSize, PdPacket
     return false;
   }
 
+  memset(packet.objects, 0, sizeof(packet.objects));
+  memset(packet.extendedData, 0, sizeof(packet.extendedData));
+  packet.extendedDataSize = 0;
+  packet.extendedHeader = {};
+
+  if (packet.header.extended)
+  {
+    if (packet.header.dataObjectCount == 0 || payloadSize < (kHeaderSize + kExtendedHeaderSize))
+    {
+      return false;
+    }
+
+    const auto rawExtendedHeader = static_cast<uint16_t>(payload[2] | (static_cast<uint16_t>(payload[3]) << 8));
+    packet.extendedHeader = decodeExtendedHeader(rawExtendedHeader);
+    if (packet.extendedHeader.dataSize > kMaxExtendedDataSize)
+    {
+      return false;
+    }
+
+    const auto availableData = payloadSize - kHeaderSize - kExtendedHeaderSize;
+    packet.extendedDataSize = static_cast<uint8_t>(min(static_cast<size_t>(packet.extendedHeader.dataSize), availableData));
+    if (packet.extendedDataSize != packet.extendedHeader.dataSize)
+    {
+      return false;
+    }
+
+    memcpy(packet.extendedData, payload + kHeaderSize + kExtendedHeaderSize, packet.extendedDataSize);
+    return true;
+  }
+
   for (uint8_t index = 0; index < packet.header.dataObjectCount; ++index)
   {
     const auto offset = kHeaderSize + (static_cast<size_t>(index) * kObjectSize);
@@ -267,7 +599,12 @@ bool Protocol::parsePayload(const uint8_t *payload, size_t payloadSize, PdPacket
   return true;
 }
 
-bool Protocol::buildSopTxFrame(const PdPacket &packet, uint8_t *buffer, size_t bufferSize, size_t &frameSize, bool appendTxOn)
+bool Protocol::buildTxFrame(const PdPacket &packet,
+                            PacketTarget target,
+                            uint8_t *buffer,
+                            size_t bufferSize,
+                            size_t &frameSize,
+                            bool appendTxOn)
 {
   uint8_t payload[kMaxPayloadSize]{};
   size_t payloadSize = 0;
@@ -283,10 +620,27 @@ bool Protocol::buildSopTxFrame(const PdPacket &packet, uint8_t *buffer, size_t b
   }
 
   size_t offset = 0;
-  buffer[offset++] = reg::kTokenSync1;
-  buffer[offset++] = reg::kTokenSync1;
-  buffer[offset++] = reg::kTokenSync1;
-  buffer[offset++] = reg::kTokenSync2;
+  switch (target)
+  {
+  case TargetSop:
+    buffer[offset++] = reg::kTokenSync1;
+    buffer[offset++] = reg::kTokenSync1;
+    buffer[offset++] = reg::kTokenSync1;
+    buffer[offset++] = reg::kTokenSync2;
+    break;
+  case TargetSopPrime:
+    buffer[offset++] = reg::kTokenSync1;
+    buffer[offset++] = reg::kTokenSync1;
+    buffer[offset++] = reg::kTokenSync3;
+    buffer[offset++] = reg::kTokenSync3;
+    break;
+  case TargetSopDoublePrime:
+    buffer[offset++] = reg::kTokenSync1;
+    buffer[offset++] = reg::kTokenSync3;
+    buffer[offset++] = reg::kTokenSync1;
+    buffer[offset++] = reg::kTokenSync3;
+    break;
+  }
   buffer[offset++] = reg::packSymToken(static_cast<uint8_t>(payloadSize));
 
   memcpy(buffer + offset, payload, payloadSize);
@@ -304,13 +658,18 @@ bool Protocol::buildSopTxFrame(const PdPacket &packet, uint8_t *buffer, size_t b
   return true;
 }
 
-bool Protocol::transmitSop(const PdPacket &packet)
+bool Protocol::buildSopTxFrame(const PdPacket &packet, uint8_t *buffer, size_t bufferSize, size_t &frameSize, bool appendTxOn)
 {
-  TxResult ignored;
-  return transmitSop(packet, ignored);
+  return buildTxFrame(packet, TargetSop, buffer, bufferSize, frameSize, appendTxOn);
 }
 
-bool Protocol::transmitSop(const PdPacket &packet, TxResult &result)
+bool Protocol::transmit(const PdPacket &packet, PacketTarget target)
+{
+  TxResult ignored;
+  return transmit(packet, target, ignored);
+}
+
+bool Protocol::transmit(const PdPacket &packet, PacketTarget target, TxResult &result)
 {
   uint8_t frame[40]{};
   size_t frameSize = 0;
@@ -318,7 +677,7 @@ bool Protocol::transmitSop(const PdPacket &packet, TxResult &result)
   result.payloadBuilt = true;
   const auto useTxOnToken = phy_.config().transmitStart == StartWithFifoToken;
   result.usedTxOnToken = useTxOnToken;
-  result.frameBuilt = buildSopTxFrame(packet, frame, sizeof(frame), frameSize, useTxOnToken);
+  result.frameBuilt = buildTxFrame(packet, target, frame, sizeof(frame), frameSize, useTxOnToken);
   result.frameSize = frameSize;
   if (!result.frameBuilt)
   {
@@ -339,6 +698,16 @@ bool Protocol::transmitSop(const PdPacket &packet, TxResult &result)
   }
 
   return true;
+}
+
+bool Protocol::transmitSop(const PdPacket &packet)
+{
+  return transmit(packet, TargetSop);
+}
+
+bool Protocol::transmitSop(const PdPacket &packet, TxResult &result)
+{
+  return transmit(packet, TargetSop, result);
 }
 
 bool Protocol::receiveMessage(RxMessage &message)

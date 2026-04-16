@@ -20,8 +20,9 @@ build_flags = -std=gnu++17
 The library is split into three layers:
 
 - `PipPD`: FUSB302 PHY / register / FIFO / CC / VBUS handling
-- `Protocol`: USB-PD packet encoding, parsing, TX frame building, and RX decoding
-- `SinkPolicy`: sink-side negotiation, retries, timeouts, PPS selection, fallback, and recovery
+- `Protocol`: USB-PD packet encoding, parsing, revision-aware TX/RX, a small unchunked PD 3.x extended-message subset, and minimal structured VDM helpers
+- `SinkPolicy`: sink-side negotiation, retries, timeouts, PPS selection, fallback, recovery, and compact PD 3.x service-message handling
+- `CableDiscovery`: compact helper for `SOP' Discover Identity` / e-marker identity probing
 
 Important boundaries:
 
@@ -36,6 +37,7 @@ Main classes:
 - `PipPD`
 - `Protocol`
 - `SinkPolicy`
+- `CableDiscovery`
 
 Core config and state:
 
@@ -52,6 +54,7 @@ PHY enums:
 - `CCLine`
 - `Current`
 - `TransmitStart`
+- `SpecRevision`
 
 Protocol types:
 
@@ -59,11 +62,22 @@ Protocol types:
 - `PdPacket`
 - `RxMessage`
 - `TxResult`
+- `PacketTarget`
 - `SourceCapabilities`
 - `FixedSupplyPdo`
 - `ProgrammableSupplyPdo`
 - `FixedRequestDataObject`
 - `PpsRequestDataObject`
+- `ExtendedHeader`
+- `ExtendedMessageType`
+- `AlertDataObject`
+- `StatusDataBlock`
+- `PpsStatusDataBlock`
+- `StructuredVdmHeader`
+- `IdHeaderVdo`
+- `CertStatVdo`
+- `ProductVdo`
+- `CableVdo`
 
 Sink policy types:
 
@@ -74,6 +88,16 @@ Sink policy types:
 - `SinkError`
 - `SupplyPreference`
 - `PowerPreference`
+- `Pd3ServiceRequestType`
+- `Pd3ServiceResult`
+
+Cable discovery types:
+
+- `CableDiscoveryState`
+- `CableIdentityQuality`
+- `CableDiscoveryTraceEventType`
+- `CableIdentity`
+- `CableDiscoveryTraceEvent`
 
 ## PipPD
 
@@ -89,6 +113,7 @@ config.wire = &Wire;
 config.i2cAddress = 0x22;
 config.interruptPin = 4;
 config.mode = Sink;
+config.specRevision = Rev30;
 config.sourceCurrent = UsbDefault;
 config.enableInternalPullDowns = true;
 config.transmitStart = StartWithControl0;
@@ -104,6 +129,7 @@ Fields:
 - `i2cAddress`
 - `interruptPin`
 - `mode`
+- `specRevision`
 - `sourceCurrent`
 - `enableInternalPullDowns`
 - `enableVbusMonitoring`
@@ -160,6 +186,8 @@ pd.lastInterrupts();
 pd.flushRxFifo();
 pd.flushTxFifo();
 pd.enableAutoCrc(true);
+pd.enableSopPrime(true);
+pd.enableSopDoublePrime(false);
 pd.prepareTransmit();
 pd.sendHardReset();
 pd.writeTxFifo(data, size);
@@ -201,9 +229,13 @@ Protocol protocol(pd);
 - encode/decode PPS APDOs
 - encode/decode fixed RDOs
 - encode/decode PPS RDOs
-- build TX frames for SOP messages
+- encode/decode unchunked extended headers
+- build/parse typed `Status` and `PPS Status`
+- build/parse typed `Alert`
+- build TX frames for SOP and `SOP'`
 - receive and decode PD messages from FUSB302 RX FIFO
 - extract `SourceCapabilities`
+- build/parse minimal structured VDM identity headers and cable identity VDOs
 
 ### Example usage
 
@@ -216,6 +248,8 @@ auto parsedPps = Protocol::parseProgrammableSupplyPdo(rawApdo);
 
 uint32_t rawRdo = Protocol::makePpsRequest(ppsRequest);
 auto parsedRdo = Protocol::parsePpsRequest(rawRdo);
+
+AlertDataObject alert = Protocol::parseAlertDataObject(rawAlert);
 ```
 
 ### RX
@@ -240,6 +274,12 @@ packet.header.messageType = CtrlGetSourceCap;
 protocol.transmitSop(packet);
 ```
 
+`Protocol` can also transmit to `SOP'` through `PacketTarget`:
+
+```cpp
+protocol.transmit(packet, TargetSopPrime);
+```
+
 ### `TxResult`
 
 `TxResult` exposes step-by-step TX diagnostics:
@@ -255,6 +295,139 @@ protocol.transmitSop(packet);
 - `usedTxOnToken`
 - `frameSize`
 - `after`
+
+### PD 3.x typed helpers
+
+Useful helpers:
+
+- `encodeExtendedHeader(...)`
+- `decodeExtendedHeader(...)`
+- `extendedType(...)`
+- `isExtendedMessage(...)`
+- `isAlertMessage(...)`
+- `isStatusMessage(...)`
+- `isPpsStatusMessage(...)`
+- `makeAlertDataObject(...)`
+- `parseAlertDataObject(...)`
+- `buildStatusData(...)`
+- `extractStatusData(...)`
+- `buildPpsStatusData(...)`
+- `extractPpsStatusData(...)`
+
+## CableDiscovery
+
+### Scope
+
+`CableDiscovery` is a narrow helper for one MVP flow only:
+
+1. send structured `Discover Identity` on `SOP'`
+2. wait for one response / timeout / NAK / BUSY
+3. decode a compact cable identity result
+
+It does not try to be a general VDM framework or a cable policy engine.
+
+### Basic setup
+
+```cpp
+#include <CableDiscovery.h>
+
+PipPD pd;
+Protocol protocol(pd);
+CableDiscovery cableDiscovery(pd, protocol);
+
+cableDiscovery.setLogStream(&Serial);
+```
+
+### Main API
+
+- `start()`
+- `update()`
+- `state()`
+- `busy()`
+- `finished()`
+- `success()`
+- `result()`
+- `decodeIdentityResponse(...)`
+- `clearTrace()`
+- `traceCount()`
+- `traceEvent(...)`
+- `printTrace(...)`
+- `printSummary(...)`
+
+### Result model
+
+`CableIdentity` intentionally stays compact.
+
+Useful fields:
+
+- `responseReceived`
+- `markerPresent`
+- `quality`
+- `productType`
+- `activeCable`
+- `passiveCable`
+- `currentCapability`
+- `usbSpeed`
+- `vendorId`
+- `productId`
+- `bcdDevice`
+- `xid`
+- `hasProductVdo`
+- `rawVdmHeader`
+- `rawIdHeader`
+- `rawCertStat`
+- `rawProductVdo`
+- `rawCableVdo`
+
+`quality` tells how usable the decoded result is:
+
+- `CableIdentityUnavailable`
+- `CableIdentityMarkerAbsent`
+- `CableIdentityPartial`
+- `CableIdentityComplete`
+
+### Discovery flow
+
+```cpp
+if (cableDiscovery.start()) {
+  while (!cableDiscovery.finished()) {
+    cableDiscovery.update();
+  }
+}
+```
+
+### Important limitations
+
+- `CableDiscovery` uses the same PD PHY/channel as `SinkPolicy`
+- do not run active `SinkPolicy.update()` and active `CableDiscovery.update()` in parallel
+- this MVP does not perform `VCONN_SWAP`
+- discovery success depends on real cable / source / topology behavior; some sink-side topologies will never expose an e-marker from this side
+
+### Failure behavior
+
+The helper distinguishes these outcomes:
+
+- `CableDiscoveryNoResponse`: no SOP' response before timeout
+- `CableDiscoveryNotSupported`: `Discover Identity` returned NAK
+- `CableDiscoveryBusy`: `Discover Identity` returned BUSY
+- `CableDiscoveryParseError`: a response arrived, but it was malformed or not usable for this MVP
+- `CableDiscoverySuccess` + `CableIdentityMarkerAbsent`: a structured identity response arrived, but it does not describe a cable marker
+- `CableDiscoverySuccess` + `CableIdentityPartial`: the response was usable, but some expected cable VDO data was missing
+
+### Cable discovery trace
+
+`CableDiscovery` keeps a small fixed-size trace buffer with events such as:
+
+- discovery started
+- request sent
+- identity response received
+- identity decoded
+- marker absent
+- parse partial
+- no response
+- not supported / busy
+- parse failure
+- PHY failure
 
 ## SinkPolicy
 
@@ -298,6 +471,8 @@ if (sinkPolicy.hasContract()) {
 - `update()`
 - `evaluateSourceCapabilities(...)`
 - `requestPps(...)`
+- `requestStatus()`
+- `requestPpsStatus()`
 - `isPpsRequestValid(...)`
 - `state()`
 - `contract()`
@@ -306,12 +481,23 @@ if (sinkPolicy.hasContract()) {
 - `lastError()`
 - `preferences()`
 - `sourceCapabilities()`
+- `activeServiceRequest()`
+- `lastServiceType()`
+- `lastServiceResult()`
+- `hasStatusData()`
+- `statusData()`
+- `hasPpsStatusData()`
+- `ppsStatusData()`
+- `hasAlert()`
+- `alert()`
+- `clearAlert()`
 - `retryCount()`
 - `clearTrace()`
 - `traceCount()`
 - `traceCapacity()`
 - `traceEvent(...)`
 - `printTrace(...)`
+- `printPd3Summary(...)`
 
 ### State machine
 
@@ -342,6 +528,99 @@ States:
 - detach recovery
 - hard-reset recovery
 - dynamic PPS updates on top of an active PPS contract
+- on-demand `Get_Status`
+- on-demand `Get_PPS_Status`
+- typed `Alert` receive while staying in `Ready`
+
+## PD 3.x service messages
+
+### Scope
+
+Current PD 3.x support is intentionally narrow:
+
+- revision-aware protocol headers and TX/RX path
+- unchunked extended messages only
+- typed `Status`
+- typed `PPS Status`
+- typed `Alert`
+- sink-side access through `SinkPolicy`
+
+Not included in this stage:
+
+- chunked extended-message orchestration
+- EPR / AVS
+- source/DRP policy
+- role-swap engine
+- full PD 3.x event framework
+
+### Requesting `Status`
+
+```cpp
+if (sinkPolicy.hasContract()) {
+  const bool queued = sinkPolicy.requestStatus();
+}
+```
+
+Result handling:
+
+```cpp
+if (sinkPolicy.lastServiceType() == Pd3ServiceStatus &&
+    sinkPolicy.lastServiceResult() == Pd3ServiceResultSuccess &&
+    sinkPolicy.hasStatusData()) {
+  const auto& status = sinkPolicy.statusData();
+}
+```
+
+### Requesting `PPS Status`
+
+```cpp
+if (sinkPolicy.isPpsContract()) {
+  const bool queued = sinkPolicy.requestPpsStatus();
+}
+```
+
+Rules:
+
+- works only when the active contract is PPS
+- does not replace `requestPps(...)`
+- timeout / not-supported does not tear down the contract
+
+### Typed `Alert`
+
+`SinkPolicy` stores the last typed `Alert` received while running the normal sink flow:
+
+```cpp
+if (sinkPolicy.hasAlert()) {
+  const auto& alert = sinkPolicy.alert();
+  sinkPolicy.clearAlert();
+}
+```
+
+### Service outcomes
+
+`lastServiceResult()` reports:
+
+- `Pd3ServiceResultPending`
+- `Pd3ServiceResultSuccess`
+- `Pd3ServiceResultNotSupported`
+- `Pd3ServiceResultBusy`
+- `Pd3ServiceResultTimeout`
+- `Pd3ServiceResultParseError`
+
+These outcomes are intentionally separate from the main negotiation state machine. A failed `Get_Status` or `Get_PPS_Status` does not by itself force recovery or clear the current contract.
+
+### Failure semantics
+
+- `Reject` / `Not_Supported` map to `Pd3ServiceResultNotSupported`
+- `Wait` maps to `Pd3ServiceResultBusy`
+- timeout maps to `Pd3ServiceResultTimeout`
+- malformed or unsupported extended payload maps to `Pd3ServiceResultParseError`
+
+### Summary helper
+
+```cpp
+sinkPolicy.printPd3Summary(Serial);
+```
 
 ## PPS behavior
 
@@ -450,6 +729,7 @@ Notes:
 
 Fields:
 
+- `specRevision`
 - `minVoltageMv`
 - `maxVoltageMv`
 - `preferredVoltageMv`
@@ -461,6 +741,7 @@ Fields:
 
 Meaning:
 
+- `specRevision` is the preferred TX revision before the partner revision is known
 - `preferredVoltageMv` is the target voltage for fixed and PPS selection
 - `preferredCurrentMa` is the preferred operating current
 - `supply = FixedOnly` disables PPS selection
@@ -529,6 +810,8 @@ Practical meaning:
 - `Accept` arrives but `PS_RDY` never arrives: `PsRdyTimeout`
 - initial PPS request rejected or answered with `Wait`: policy falls back to fixed PDO selection
 - active PPS update rejected, answered with `Wait`, or timed out: previous contract remains active
+- `Get_Status` / `Get_PPS_Status` timeout: service result becomes `Pd3ServiceResultTimeout` and the current contract stays active
+- malformed `Status` / `PPS Status` payload: service result becomes `Pd3ServiceResultParseError`
 
 ## Fallback Semantics
 
@@ -541,17 +824,29 @@ Practical meaning:
 
 - FUSB302 PHY/core support
 - PD protocol TX/RX
+- revision-aware protocol TX/RX up to PD 3.0
+- unchunked extended-message support for `Status` and `PPS Status`
+- typed `Alert` decode
+- on-demand `Get_Status`
+- on-demand `Get_PPS_Status`
+- `SOP'` TX support for cable discovery
+- minimal structured VDM Discover Identity request/response support
 - `Source_Capabilities` decode
 - fixed PDO negotiation
 - PPS APDO negotiation
 - `PreferPps -> fixed PDO` fallback
 - active PPS voltage/current update
+- minimal e-marker / cable identity discovery helper
 - retries, timeouts, and recovery
 - debug register dump
 
 ## Not Supported Yet
 
-- PPS Status messages
+- chunked extended messages
+- general VDM framework
+- EPR / AVS / 240 W directions
+- `VCONN_SWAP` orchestration
+- full cable policy engine
 - source mode policy
 - DRP policy
 - event system
